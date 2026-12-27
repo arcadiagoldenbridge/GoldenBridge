@@ -55,8 +55,8 @@ Language-specific overviews: [English](README.en.md) · [Français](README.fr.md
 
 ## Repository
 
-- GitHub: https://github.com/Organisation-Arcadia/GoldenBridge
-- Pages: https://organisation-arcadia.github.io/goldenbridge.github.io
+- GitHub: https://github.com/arcadiagoldenbridge/GoldenBridge
+- Pages: https://arcadiagoldenbridge.github.io
 
 ## Crédits & Licence
 

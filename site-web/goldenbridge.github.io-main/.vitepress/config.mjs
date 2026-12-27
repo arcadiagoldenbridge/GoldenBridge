@@ -77,7 +77,7 @@ const TRANSLATED_PAGES = [...Object.keys(titles), 'TROUBLESHOOTING']
 // Public URL of the deployed site (GitHub Pages user site at the domain root).
 // Used for the sitemap, canonical links and Open Graph tags so search engines
 // and link previews always see absolute, stable URLs.
-const SITE_URL = 'https://organisation-arcadia.github.io/goldenbridge.github.io/'
+const SITE_URL = 'https://arcadiagoldenbridge.github.io/'
 const SITE_TITLE = 'GoldenBridge'
 const SITE_DESCRIPTION = 'Experimental macOS patching for unsupported Intel Macs'
 const SITE_DESCRIPTION_DE = 'Anleitung, um macOS auf nicht unterstützte Geräte zu bringen'
@@ -275,7 +275,7 @@ export default defineConfig({
     lang: 'en-US',
     title: SITE_TITLE,
     description: SITE_DESCRIPTION,
-    base: '/goldenbridge.github.io/',
+    base: '/',
     rewrites: {
         'README.md': 'index.md',
     },
@@ -409,11 +409,11 @@ export default defineConfig({
                     { text: 'Issues', link: '/de/issues/', activeMatch: '^/de/issues/' },
                 ],
                 socialLinks: [
-                    { icon: 'github', link: 'https://github.com/organisation-arcadia/GoldenBridge/' },
+                    { icon: 'github', link: 'https://github.com/arcadiagoldenbridge/GoldenBridge/' },
                     { icon: { svg: RSS_ICON }, link: `${SITE_URL}announcements.xml`, ariaLabel: 'RSS-Feed der Ankündigungen' },
                 ],
                 editLink: {
-                    pattern: 'https://github.com/organisation-arcadia/goldenbridge.github.io/edit/main/:path',
+                    pattern: 'https://github.com/arcadiagoldenbridge/arcadiagoldenbridge.github.io/edit/main/:path',
                     text: 'Hilf uns, diese Seite zu verbessern!',
                 },
                 footer: {
@@ -557,7 +557,7 @@ export default defineConfig({
             { icon: { svg: RSS_ICON }, link: `${SITE_URL}announcements.xml`, ariaLabel: 'Announcements RSS feed' },
         ],
         editLink: {
-            pattern: 'https://github.com/organisation-arcadia/goldenbridge.github.io/edit/main/:path',
+            pattern: 'https://github.com/arcadiagoldenbridge/arcadiagoldenbridge.github.io/edit/main/:path',
             text: 'Help us improve this page!',
         },
         search: {
