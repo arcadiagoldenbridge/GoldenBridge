@@ -15,6 +15,16 @@ does not currently produce a bootable or flashable Golden Gate installer, and
 post-install patching is not ready. Do not treat the experimental payload as an
 installer or erase a disk for this mode. See [HANDOFF_GOLDENGATE.md](HANDOFF_GOLDENGATE.md).
 
+## État actuel de macOS 27 Golden Gate
+
+- Noyau hybride Darwin 27.2.0 + T2 (`j214kap`) + APFS (`is_arv_enabled=0`) +
+  caches dyld (`x86_64h`/`arm64e`) : fonctionnels au boot.
+- Émulation user-space `hao-runtime` (`arm64e` -> `x86_64`) : **3/9 démons
+  critiques validés jusqu'à `main()`** (`launchd`, `xpcproxy`, `syslogd`), 6 démons
+  en cours de résolution (`opendirectoryd`, `securityd`, `cfprefsd`, `distnoted`,
+  `WindowServer`, `loginwindow` — cycle de parcours des classes `libobjc`).
+- Statut : **Expérimental** (ne pas utiliser sur un volume de production).
+
 ## Architecture
 
 - Hybrid boot chain: macOS 27 Golden Gate on Intel / T2 Macs.
@@ -31,7 +41,7 @@ installer or erase a disk for this mode. See [HANDOFF_GOLDENGATE.md](HANDOFF_GOL
 | HaoExec.kext | experimental |
 | IntelCommpage.kext | experimental |
 | dyld patching (x86_64h/arm64e) | in progress |
-| boot-chain-sim.sh (9 daemons) | 0/9 PASS (cfprefsd SIGABRT) |
+| boot-chain-sim.sh (9 daemons) | 3/9 PASS (launchd, xpcproxy, syslogd) |
 | payload_hybrid / manifest | pending 9/9 PASS |
 
 ## Usage
@@ -46,7 +56,7 @@ Language-specific overviews: [English](README.en.md) · [Français](README.fr.md
 ## Repository
 
 - GitHub: https://github.com/Organisation-Arcadia/GoldenBridge
-- Pages: https://goldenbridge.github.io
+- Pages: https://organisation-arcadia.github.io/goldenbridge.github.io
 
 ## Crédits & Licence
 

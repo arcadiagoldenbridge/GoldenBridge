@@ -7260,51 +7260,41 @@ static void hao_clean_one_class_list(uint64_t cls)
     /* Mark before recursing to break cycles. */
     hao_mark_cleaned(cls);
 
-    /* Clean the root's own firstSubclass (rw+0x10) and nextSiblingClass
-     * (rw+0x18): zero host/self pointers. */
-    hao_zero_field_if_bad(rw, 0x10, cls);
-    hao_zero_field_if_bad(rw, 0x18, cls);
-
-    /* firstSub list: walk siblings, severing bad links, then recurse. */
-    uint64_t seen[256]; int nseen = 0;
-    uint64_t first = 0;
+    /* Save the subclass links before zeroing them. */
+    uint64_t first = 0, next = 0;
     hao_probe_read8(rw + 0x10, &first); first &= 0x7ffffffffff8ull;
+    hao_probe_read8(rw + 0x18, &next); next &= 0x7ffffffffff8ull;
+
+    /* Zero this node's subclass links unconditionally: the guest libobjc
+     * rebuilds them during realization, and leaving stale/cyclic pointers
+     * makes foreach_realized_class_and_subclass_2 follow them and abort. */
+    {
+        uint64_t lo = rw + 0x10, v = 0;
+        int prot = hao_guest_write_begin(lo & ~4095ull, (lo + 8 + 4095) & ~4095ull);
+        if (prot >= 0) { memcpy((void *)(uintptr_t)lo, &v, 8); hao_guest_write_end(prot); }
+    }
+    {
+        uint64_t lo = rw + 0x18, v = 0;
+        int prot = hao_guest_write_begin(lo & ~4095ull, (lo + 8 + 4095) & ~4095ull);
+        if (prot >= 0) { memcpy((void *)(uintptr_t)lo, &v, 8); hao_guest_write_end(prot); }
+    }
+
+    /* Recurse into the (saved) children and siblings to clean their lists. */
+    if (first && !hao_already_cleaned(first)) hao_clean_one_class_list(first);
     uint64_t cur = first;
-    uint64_t prev = 0;
     int n = 0;
     while (cur && n < 256) {
-        int bad = (cur == cls) || (cur >= 0x700000000000ull);
-        for (int i = 0; i < nseen; i++) if (seen[i] == cur) { bad = 1; break; }
-        if (bad) {
-            if (prev == 0) {
-                uint64_t lo = rw + 0x10, v = 0;
-                int prot = hao_guest_write_begin(lo & ~4095ull, (lo + 8 + 4095) & ~4095ull);
-                if (prot >= 0) { memcpy((void *)(uintptr_t)lo, &v, 8); hao_guest_write_end(prot); }
-            } else {
-                uint64_t pdb = 0;
-                if (hao_probe_read8(prev + 0x20, &pdb) && (pdb & 0x8000000000000000ull)) {
-                    uint64_t prw = pdb & 0x7ffffffffff8ull;
-                    uint64_t lo = prw + 0x18, v = 0;
-                    int prot = hao_guest_write_begin(lo & ~4095ull, (lo + 8 + 4095) & ~4095ull);
-                    if (prot >= 0) { memcpy((void *)(uintptr_t)lo, &v, 8); hao_guest_write_end(prot); }
-                }
-            }
-            break;
-        }
-        seen[nseen++] = cur;
-        n++;
-        /* recurse into this child to clean its own lists */
-        hao_clean_one_class_list(cur);
-        /* read next */
         uint64_t ndb = 0, nxt = 0;
         if (hao_probe_read8(cur + 0x20, &ndb) && (ndb & 0x8000000000000000ull)) {
             uint64_t nrw = ndb & 0x7ffffffffff8ull;
             if (nrw) hao_probe_read8(nrw + 0x18, &nxt);
         }
-        prev = cur;
-        cur = nxt & 0x7ffffffffff8ull;
+        nxt &= 0x7ffffffffff8ull;
+        if (nxt && !hao_already_cleaned(nxt)) hao_clean_one_class_list(nxt);
+        cur = nxt;
+        n++;
     }
-    fprintf(stderr, "hao: clean-class-walk: cleaned %#llx: %d nodes kept\n", (unsigned long long)cls, n);
+    fprintf(stderr, "hao: clean-class-walk: cleaned %#llx: %d nodes\n", (unsigned long long)cls, n);
 }
 
 static void trap_clean_class_walk(hao_thread *t, uint64_t arg)

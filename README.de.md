@@ -14,6 +14,11 @@ Experimentelles macOS-Patcherprojekt für nicht unterstützte Intel-Macs, einsch
 
 Die hybride Unterstützung für Golden Gate 27 ist experimentell und unvollständig. Das Projekt erstellt derzeit keinen startfähigen oder flashbaren Golden-Gate-Installer; auch die Patches nach der Installation sind noch nicht bereit. Verwenden Sie das experimentelle Payload nicht als Installer und löschen Sie für diesen Modus kein Laufwerk. Den technischen Stand und die offenen Arbeiten finden Sie in [HANDOFF_GOLDENGATE.md](HANDOFF_GOLDENGATE.md).
 
+Aktueller Stand von macOS 27 Golden Gate:
+- Hybrid-Kernel Darwin 27.2.0 + T2 (`j214kap`) + APFS (`is_arv_enabled=0`) + dyld-Caches (`x86_64h`/`arm64e`): beim Boot funktionsfähig.
+- User-Space-Emulation `hao-runtime` (`arm64e` -> `x86_64`): **3/9 kritische Daemons bis `main()` validiert** (`launchd`, `xpcproxy`, `syslogd`), 6 Daemons in Bearbeitung (`opendirectoryd`, `securityd`, `cfprefsd`, `distnoted`, `WindowServer`, `loginwindow` — `libobjc`-Klassenliste-Durchlaufzyklus).
+- Status: **Experimentell** (nicht auf einem Produktionsvolume verwenden).
+
 Die vorhandenen Patch- und EFI-Funktionen von GoldenBridge für unterstützte macOS-Versionen sind von der unfertigen Golden-Gate-Arbeit getrennt. Die Hardwareunterstützung hängt vom Mac-Modell ab. Sichern Sie Ihre Daten, bevor Sie System- oder Starteinstellungen ändern.
 
 ## GoldenBridge installieren

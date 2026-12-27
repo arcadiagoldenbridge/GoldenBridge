@@ -51,7 +51,7 @@ DISCUSSIONS_LIMIT = int(os.environ.get("DISCUSSIONS_LIMIT") or 300)
 MAINTAINER_ROLES = {"OWNER", "MEMBER", "COLLABORATOR"}
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
 
-SITE_URL = "https://goldenbridge.github.io/"
+SITE_URL = "https://organisation-arcadia.github.io/goldenbridge.github.io/"
 SITE_TITLE = "BridgePatcher"
 OWNER, NAME = REPO.split("/", 1)
 
