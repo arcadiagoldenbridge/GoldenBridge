@@ -1,0 +1,90 @@
+{
+  "schema": 3,
+  "id": "dev-session",
+  "version": 1,
+  "summary": "Dev images only: the test account comes up logged in, with no lock screen, no password prompts and the GUI helper",
+  "status": "dev",
+  "pack": "dev",
+  "stage": "post",
+  "order_group": "image",
+  "order_rank": 520,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "verified input row dev_session_config present"
+    }
+  ],
+  "effects": [
+    "delta:data"
+  ],
+  "states": [
+    "post-snapshot"
+  ],
+  "provides": [
+    "patch:dev-session"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "inputs": [
+    "dev_session_config"
+  ],
+  "mkdir": [
+    {
+      "path": "private/var/db/hao-dev",
+      "mode": "0700",
+      "owner": "root:wheel",
+      "reason": "Data volume; holds session.conf (the test account and GUI helper): root:wheel 0700"
+    }
+  ],
+  "install": [
+    {
+      "to": "usr/local/libexec/dev-session",
+      "from": "file:patches/system/files/dev-session/dev-session.zsh",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/system/files/dev-session/dev-session.zsh",
+        "note": "Data volume; src/dev-session.zsh, root:wheel 0755: makes the test account (random password, root-only), automatic login, Setup panes seen, screen lock off, GUI helper TCC grants"
+      },
+      "mode": "0755",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "Library/LaunchDaemons/dev.hao.session.plist",
+      "from": "file:patches/system/files/dev-session/dev.hao.session.plist",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/system/files/dev-session/dev.hao.session.plist",
+        "note": "Data volume; runs dev-session at every boot (idempotent); root:wheel 0644"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "private/var/db/hao-dev/session.conf",
+      "from": "artifact:dev_session_config",
+      "origin": {
+        "kind": "hao",
+        "row": "dev_session_config",
+        "note": "Data volume; the account name and the GUI helper's path and identifier (private input), root:wheel 0600"
+      },
+      "mode": "0600",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "private/var/db/.AppleSetupDone",
+      "from": "file:patches/system/files/dev-session/AppleSetupDone",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/system/files/dev-session/AppleSetupDone",
+        "note": "Data volume; empty marker, root:wheel 0644: the dev image skips Setup Assistant (the script makes the account)"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    }
+  ]
+}

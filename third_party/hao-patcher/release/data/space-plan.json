@@ -1,0 +1,37 @@
+{
+ "note": "What making the USB installer keeps on disk, by stage (tools/hao/src/space.py). GB, measured on 26B131 / 25G342, 2026-11-16 (the donor pass peak: 25.9 GB in the Tahoe VM rerun), except where 'estimate' says so. Downloads (Apple's IPSW and installer too, whole) and our assets come from release.json, and so do the sizes of the IPSW's disk images (made_on_mac); images_gb is for a release that does not give it. kit_stage_mac_gb: the staged kit, 7.3 GB in builder's 2026-11-16 22:30 proof; removed after the write unless --keep-kit.",
+ "measured": {
+  "place_unpack_gb": 1.4,
+  "made_small_gb": 0.6,
+  "metallib_work_gb": 2.0,
+  "donor_tree_gb": 9.6,
+  "donor_rows_gb": 3.1,
+  "donor_scratch_gb": 5.6,
+  "basesystem_gb": 1.46,
+  "kit_stage_mac_gb": 7.3,
+  "kit_rest_drive_gb": 3.0,
+  "hao_folder_gb": 0.2,
+  "scratch_gb": 2.0
+ },
+ "estimate": [
+  "metallib_work_gb"
+ ],
+ "images_gb": 23.7,
+ "boot_partition_gb": 1.8,
+ "margin_gb": 3.0,
+ "drive_free_fraction": 0.96,
+ "recovery_work_gb": 3.0,
+ "build_drive": {
+  "note": "The single-laptop SSD (space.build_drive) beyond the USB installer's content. local_work_gb: the assembler's copies (source, Python, site, hooks, posts) after golden-assemble.sh's bootstrap, 4.3 GB used on the fresh builder-work volume (df, golden-run a838639a, 2026-11-30). bundle_gb: the beta image's data chunks, 39.2 GB uncompressed (ssdimg info, image integrate-88625d23-dev-beta, 110 GB, 2026-11-30; 23.2 GB zstd), the size of a bundle the Recovery writes without zstd. efi_gb: diskutil's EFI partition (209715200 bytes). margin_gb covers the assembly's transient files, which were not measured.",
+  "local_work_gb": 4.4,
+  "bundle_gb": 39.2,
+  "efi_gb": 0.2,
+  "margin_gb": 10
+ },
+ "install_disk": {
+  "note": "The internal disk hao install needs (space.install_disk). installed_gb: the APFS volumes of a finished hao 26B131 system with the rebuilt shared cache, largest of eight images on MacBookPro9,2 (2026-11-18; Data after first boot). The install's own peak on the internal disk was not recorded; it is that system plus the larger of the shared-cache rebuild's own free-space gate and the rebuilt family plus its installation gate (release/cache-rebuild). margin_gb covers what these numbers miss; the minimum is rounded up to 10 GB.",
+  "installed_gb": {"system": 20.7, "preboot": 14.4, "recovery": 1.5, "data": 6.6},
+  "family_gb": 8,
+  "margin_gb": 10
+ }
+}

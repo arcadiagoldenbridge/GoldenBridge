@@ -1,0 +1,1 @@
+../../store/artifacts/Install macOS Golden Gate.app

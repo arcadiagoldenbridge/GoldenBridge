@@ -1,0 +1,86 @@
+# macOS Sequoia
+
+![](./images/macos-sequoia.png)
+
+*Banner: Dortania's OpenCore Legacy Patcher documentation.*
+
+Another year, another release.
+
+This time Apple dropped surprisingly few amount of Macs. With the release of Dortania's OpenCore Legacy Patcher 2.0.0, early support for macOS Sequoia has been implemented.
+
+::: info
+BridgePatcher is based on Dortania's OpenCore Legacy Patcher. Version numbers such as 2.0.0 on this page are releases of Dortania's OpenCore Legacy Patcher, not BridgePatcher versions. BridgePatcher's own versions start at 3.0.0 alpha 4.1.
+:::
+
+
+## Newly dropped hardware
+
+* MacBookAir8,1 :       MacBook Air (2018)
+* MacBookAir8,2 :       MacBook Air (2019)
+
+::: warning Not supported on Sequoia
+BridgePatcher does not support these two T2 Macs on macOS Sequoia either. They are only supported on macOS Tahoe. See the [macOS Tahoe page](TAHOE-DROP.md) for details.
+:::
+
+## Current status
+
+Dortania's OpenCore Legacy Patcher 2.0.0 supports Sequoia for the models below, however some challenges remain. You can find information about them further down this page.
+
+<img width="625" alt="" src="./images/OCLP-200-Initial-Support.png">
+
+*Banner: based on Dortania's OpenCore Legacy Patcher documentation, with the models, version and icon changed to BridgePatcher's.*
+
+MacBook Air support on Sequoia ends with the 2017 models (MacBookAir7,x). The MacBookAir8,x models listed above are not supported by BridgePatcher on Sequoia. Unsupported T2 Macs are only supported on macOS Tahoe. See [T2 security chip](#t2-security-chip) below.
+
+## Non-functional features
+
+On majority of patched Macs, iPhone Mirroring and Apple Intelligence won't be functional.
+
+iPhone Mirroring requires T2 for attestation and Apple Intelligence requires an NPU only found in Apple Silicon, the patcher is unable to provide a fix for these as they're hardware requirements.
+
+## Issues
+
+* [Dual socket CPUs with Mac Pros and Xserve](#dual-socket-cpus-with-mac-pro-2008-and-xserve-2008)
+* [T2 Security chip](#t2-security-chip)
+* [USB 1.1 (OHCI/UHCI) Support](#usb-1-1-ohci-uhci-support)
+* [Graphics support and issues](#graphics-support-and-issues)
+
+
+### Dual socket CPUs with Mac Pro 2008 and Xserve 2008
+
+Booting Sequoia on Mac Pro 2008 (MacPro3,1) or Xserve 2008 (Xserve2,1) with more than 4 cores used to cause a kernel panic, so older patcher versions disabled the additional cores.
+
+The panic comes from the order in which the CPUs of these dual socket machines start up. BridgePatcher now fixes that ordering in the kernel, so all cores are usable on Sequoia and when dual booting older macOS versions. No setting is needed.
+
+### T2 security chip
+
+Booting T2 Macs such as the MacBookAir8,x (2018/19) series through OpenCorePkg used to end in a kernel panic, because AppleKeyStore.kext ran into timeouts while communicating with the T2 chip:
+
+```
+"AppleKeyStore":3212:0: sks timeout strike 18
+"AppleKeyStore":3212:0: sks timeout strike 19
+"AppleKeyStore":3212:0: sks timeout strike 20
+panic(cpu 0 caller 0xffffff801cd12509): "AppleSEPManager panic for "AppleKeyStore": sks request timeout" @AppleSEPManagerIntel.cpp:809
+```
+
+BridgePatcher has resolved this panic, but only for macOS Tahoe. **The MacBookAir8,1 and MacBookAir8,2 are not supported by BridgePatcher on Sequoia**: unsupported T2 Macs are only supported on Tahoe, where T2 support is still in **alpha**. See the [macOS Tahoe page](TAHOE-DROP.md#t2-security-chip) for the current status.
+
+If you want to help test or share results, please use [GitHub Discussions](https://github.com/bridgepatcher/BridgePatcher/discussions) or [r/BridgePatcher](https://www.reddit.com/r/BridgePatcher/).
+
+### USB 1.1 (OHCI/UHCI) Support
+
+For Penryn systems, pre-2013 Mac Pros and Xserve, USB 1.1 support was outright removed in macOS Ventura, therefore this applies all the way to Sequoia.
+While USB 1.1 may seem unimportant, it handles many important devices on your system. These include:
+
+* Keyboard and Trackpad for laptops
+* IR Receivers
+* Bluetooth
+
+Refer to [the troubleshooting page](TROUBLESHOOT-HARDWARE.md#keyboard-mouse-and-trackpad-not-working-in-installer-or-after-update) on how to workaround this issue.
+
+
+### Graphics support and issues
+This build includes both Legacy Metal and non-Metal patches for macOS Sequoia. Refer to the following links for more information about Legacy Metal and non-Metal support and their respective issues.
+
+* [Legacy Metal](https://github.com/dortania/OpenCore-Legacy-Patcher/issues/1008)
+* [Non-Metal](https://github.com/dortania/OpenCore-Legacy-Patcher/issues/108)

@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "metalold_selectors",
+  "class": "ours",
+  "publish": "tar",
+  "bundle": "hao-payloads",
+  "include": [
+    "libmetalold-selectors.dylib"
+  ],
+  "reason": "libmetalold-selectors.dylib compiled from src/shims/metalold-selectors/metalold_selectors.m (our source), the only file the recipe installs; build.json is left out (it holds the build's commit and date); no Apple code, no private paths",
+  "pins": {
+    "25G332": {
+      "sha256": "c9d748d72f7116668712e481e9ee53f016a6b2ea7b8078f3738f3706cf5f36ac",
+      "path": "store/artifacts/metalold-selectors-20261105-03d169d7ddae"
+    },
+    "25G342": {
+      "sha256": "877010266696cce1c44f1afd59f287f7c9a3fe491f9032d4f30b58df45058d4f",
+      "path": "store/artifacts/metalold-selectors-20261213-ea399bf3959b",
+      "hash_scope": "release-files"
+    }
+  }
+}

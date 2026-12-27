@@ -1,0 +1,459 @@
+// Package hardware is the base layers' two parts that came from OpenCore Legacy Patcher's Python: its legacy hardware
+// overlay (row oclp_hardware) installed on an offline System and Data, as release/host-tools/oclp-hardware applies it, and
+// the KDK's Intel kernel extensions, as OCLP's kdk_intel_payload.py prepares them.
+package hardware
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	coreplist "github.com/lythka/hao/core/plist"
+	"github.com/lythka/hao/core/producer"
+	"github.com/lythka/hao/core/pyjson"
+	"github.com/lythka/hao/core/work"
+)
+
+const (
+	recordPath = "System/Library/CoreServices/OpenCore-Legacy-Patcher.plist"
+	repairPath = "private/etc/rc.server"
+)
+
+// The preferences OCLP's non-Metal patches set; a Metal overlay takes them out again (sys_patch.py).
+var nonMetalKeys = []string{"Moraea_DarkMenuBar", "Moraea_BlurBeta", "Moraea.EnableSpinHack", "Amy.MenuBar2Beta",
+	"Moraea_RimBetaDisabled", "Moraea_ColorWidgetDisabled", "Moraea_BacklightHack", "ShowDate",
+	"InternalDebugUseGPUProcessForCanvasRenderingEnabled", "WebKitExperimentalUseGPUProcessForCanvasRenderingEnabled",
+	"WebKitPreferences.acceleratedDrawingEnabled", "NSEnableAppKitMenus", "NSZoomButtonShowMenu"}
+
+// The operations of an old OCLP record whose kernel extensions are taken out of Data.
+var recordOperations = []string{"Overwrite System Volume", "Overwrite Data Volume", "Merge System Volume", "Merge Data Volume"}
+
+var darwinVersion = regexp.MustCompile(`Darwin Kernel Version (\d+)\.(\d+)\.(\d+)`)
+
+// PlanApply validates the OCLP hardware overlay against read-only art, sys, and data roots,
+// stages generated plists strictly into stageDir, and returns a HardwareApplyPlan for disk/image.
+func PlanApply(art, sys, data *os.Root, stageDir string, now func() time.Time) (*producer.HardwareApplyPlan, error) {
+	profile, err := readObject(art, "install-map.json")
+	if err != nil {
+		return nil, err
+	}
+	build, err := readObject(art, "build.json")
+	if err != nil {
+		return nil, err
+	}
+	entries, ok := profile.Get("entries").([]any)
+	if !ok {
+		return nil, errors.New("the hardware map has no list of entries")
+	}
+	id, err := identity(sys)
+	if err != nil {
+		return nil, err
+	}
+	want, _ := profile.Get("target_darwin_major").(json.Number)
+	if f, err := want.Float64(); err != nil || f != float64(id.major) {
+		return nil, fmt.Errorf("hardware map applies to Darwin %s", want)
+	}
+	plan := &producer.HardwareApplyPlan{
+		DataRelocateDir: "Library/Relocated Extensions",
+		RepairSrcRel:    "payload/RSRRepair",
+		RepairDstRel:    repairPath,
+		RecordStageRel:  path.Join("system", recordPath),
+		RecordDstRel:    recordPath,
+	}
+	var removed []string
+	prefs := pyjson.New()
+	const plugins = "Library/Application Support/SkyLightPlugins"
+	if exists(data, plugins) {
+		plan.DataRemovals = append(plan.DataRemovals, plugins)
+		removed = append(removed, plugins)
+	}
+	for _, p := range []struct {
+		name    string
+		keys    []string
+		limited bool
+	}{{"com.apple.CoreDisplay.plist", []string{"useMetal", "useIOP"}, true}, {".GlobalPreferences.plist", nonMetalKeys, false}} {
+		rel := "Library/Preferences/" + p.name
+		changed, out, err := planPreferenceEdit(data, rel, p.keys, p.limited)
+		if err != nil {
+			return nil, err
+		}
+		if len(changed) > 0 {
+			dst := filepath.Join(stageDir, "data", filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(dst, out, 0o644); err != nil {
+				return nil, err
+			}
+			plan.DataPrefWrites = append(plan.DataPrefWrites, rel)
+			prefs.Set(p.name, changed)
+		}
+	}
+	if exists(sys, recordPath) {
+		kexts, err := recordKexts(sys)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range kexts {
+			if exists(data, rel) {
+				plan.DataRemovals = append(plan.DataRemovals, rel)
+				removed = append(removed, rel)
+			}
+		}
+	}
+	before := time.Date(2021, 10, 1, 0, 0, 0, 0, time.Local)
+	for _, name := range kextNames(data) {
+		from, to := "Library/Extensions/"+name, plan.DataRelocateDir+"/"+name
+		st, err := data.Stat(from)
+		if err != nil {
+			return nil, err
+		}
+		if !st.ModTime().Before(before) {
+			continue
+		}
+		plan.DataRenames = append(plan.DataRenames, producer.HardwareRename{From: from, To: to})
+		removed = append(removed, from+" -> "+to)
+	}
+	clean := pyjson.New().Set("removed", removed).Set("preferences", prefs)
+
+	var installed []string
+	for i, e := range entries {
+		o, _ := e.(*pyjson.Object)
+		if o == nil || o.Str("destination") == "" || o.Str("support_package_relative_path") == "" {
+			return nil, fmt.Errorf("the hardware map's entry %d is incomplete", i)
+		}
+		dest := o.Str("destination")
+		parent := path.Dir(path.Clean(strings.TrimLeft(dest, "/")))
+		if st, err := sys.Stat(parent); err != nil || !st.IsDir() {
+			return nil, errors.New("hardware destination parent missing: " + path.Join(sys.Name(), parent))
+		}
+		plan.SystemOps = append(plan.SystemOps, producer.HardwareInstallOp{
+			Operation: o.Str("operation"),
+			SrcRel:    path.Join("payload", o.Str("support_package_relative_path")),
+			ParentRel: parent,
+			Dest:      dest,
+		})
+		installed = append(installed, dest)
+	}
+	sn, err := nodeAt(art, "payload/RSRRepair")
+	if err != nil {
+		return nil, err
+	}
+	r, err := sn.OpenFile()
+	sn.Close()
+	if err != nil {
+		return nil, err
+	}
+	repairSum, _, err := work.Hash(context.Background(), r, nil)
+	r.Close()
+	if err != nil {
+		return nil, err
+	}
+	recBody, err := buildRecordPlist(profile, build, id, now)
+	if err != nil {
+		return nil, err
+	}
+	recStage := filepath.Join(stageDir, filepath.FromSlash(plan.RecordStageRel))
+	if err := os.MkdirAll(filepath.Dir(recStage), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(recStage, recBody, 0o644); err != nil {
+		return nil, err
+	}
+	plan.Body = append(pyjson.Dumps(pyjson.New().Set("operation", "apply-oclp-hardware").Set("actual_target", id.json()).
+		Set("donor_policy", profile.Get("donor_policy")).Set("installed", installed).Set("cleanup", clean).
+		Set("rsrrepair_sha256", repairSum).
+		Set("finalization", "REQUIRED: declared donor KDK, final Boot/System KC, Preboot and snapshot stages"), 2, false), '\n')
+	return plan, nil
+}
+
+func planPreferenceEdit(data *os.Root, name string, keys []string, limited bool) ([]string, []byte, error) {
+	if !exists(data, name) {
+		return nil, nil, nil
+	}
+	raw, err := data.ReadFile(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	v, _, err := coreplist.ReadPlist(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Data's %s: %w", name, err)
+	}
+	d, _ := v.(*coreplist.PlistDict)
+	if d == nil {
+		return nil, nil, nil
+	}
+	var changed []string
+	for _, k := range keys {
+		if x, ok := d.Get(k); ok && (!limited || yesNo(x)) {
+			changed = append(changed, k)
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil, nil
+	}
+	for _, k := range changed {
+		i := slices.Index(d.Keys, k)
+		d.Keys, d.Values = slices.Delete(d.Keys, i, i+1), slices.Delete(d.Values, i, i+1)
+	}
+	out, err := coreplist.WritePlist(d, bytes.HasPrefix(raw, []byte("bplist")))
+	return changed, out, err
+}
+
+func readObject(r *os.Root, name string) (*pyjson.Object, error) {
+	data, err := r.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	v, err := pyjson.Decode(data)
+	o, _ := v.(*pyjson.Object)
+	if err == nil && o == nil {
+		err = errors.New("not a JSON object")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the overlay's %s: %w", name, err)
+	}
+	return o, nil
+}
+
+// target is what the overlay goes on, from the System itself.
+type target struct {
+	version, build string
+	major, minor   int
+	kernel         string // sha256
+}
+
+func (t target) json() *pyjson.Object {
+	return pyjson.New().Set("product_version", t.version).Set("product_build", t.build).Set("darwin_major", t.major).
+		Set("darwin_minor", t.minor).Set("kernel_sha256", t.kernel)
+}
+
+// identity is the System's version and build, and its kernel's Darwin version and sha256.
+func identity(sys *os.Root) (target, error) {
+	var t target
+	data, err := sys.ReadFile("System/Library/CoreServices/SystemVersion.plist")
+	if err != nil {
+		return t, err
+	}
+	v, _, err := coreplist.ReadPlist(data)
+	d, _ := v.(*coreplist.PlistDict)
+	if err != nil || d == nil {
+		return t, errors.Join(errors.New("the target's SystemVersion.plist is no dictionary"), err)
+	}
+	version, _ := d.Get("ProductVersion")
+	build, _ := d.Get("ProductBuildVersion")
+	var ok1, ok2 bool
+	if t.version, ok1 = version.(string); !ok1 {
+		return t, errors.New("the target's SystemVersion.plist has no ProductVersion")
+	}
+	if t.build, ok2 = build.(string); !ok2 {
+		return t, errors.New("the target's SystemVersion.plist has no ProductBuildVersion")
+	}
+	kernel, err := sys.ReadFile("System/Library/Kernels/kernel")
+	if err != nil {
+		return t, err
+	}
+	m := darwinVersion.FindSubmatch(kernel)
+	if m == nil {
+		return t, errors.New("target kernel has no Darwin identity")
+	}
+	var err1, err2 error
+	t.major, err1 = strconv.Atoi(string(m[1]))
+	t.minor, err2 = strconv.Atoi(string(m[2]))
+	t.kernel = work.SHA256(kernel)
+	return t, errors.Join(err1, err2)
+}
+
+// exists is pathlib's exists: the name, its links followed, is there.
+func exists(r *os.Root, name string) bool {
+	_, err := r.Stat(name)
+	return err == nil
+}
+
+// kextNames are the names in Data's Library/Extensions that end in .kext, in the folder's own order (pathlib's glob).
+func kextNames(data *os.Root) []string {
+	f, err := data.Open("Library/Extensions")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	entries, _ := f.ReadDir(-1)
+	var names []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".kext") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// yesNo is Python's `value in (False, True, '0', '1', 'false', 'true')`, where 0 and 1 are False and True.
+func yesNo(v any) bool {
+	switch v := v.(type) {
+	case bool:
+		return true
+	case string:
+		return v == "0" || v == "1" || v == "false" || v == "true"
+	case int64:
+		return v == 0 || v == 1
+	case uint64:
+		return v == 0 || v == 1
+	case float64:
+		return v == 0 || v == 1
+	}
+	return false
+}
+
+// recordKexts are the kernel extensions an old OCLP record lists in a folder named ...Extensions, as Data paths.
+func recordKexts(sys *os.Root) ([]string, error) {
+	data, err := sys.ReadFile(recordPath)
+	if err != nil {
+		return nil, err
+	}
+	v, _, err := coreplist.ReadPlist(data)
+	top, _ := v.(*coreplist.PlistDict)
+	if err != nil || top == nil {
+		return nil, errors.Join(errors.New("the System's old OCLP record is no dictionary"), err)
+	}
+	var out []string
+	for _, p := range top.Values {
+		set, _ := p.(*coreplist.PlistDict)
+		if set == nil {
+			continue
+		}
+		for _, op := range recordOperations {
+			x, ok := set.Get(op)
+			if !ok {
+				continue
+			}
+			folders, _ := x.(*coreplist.PlistDict)
+			if folders == nil {
+				return nil, fmt.Errorf("the System's old OCLP record has a %q that is no dictionary", op)
+			}
+			for i, folder := range folders.Keys {
+				if !strings.HasSuffix(folder, "Extensions") {
+					continue
+				}
+				var names []any
+				switch e := folders.Values[i].(type) {
+				case *coreplist.PlistDict:
+					names = make([]any, len(e.Keys))
+					for i, k := range e.Keys {
+						names[i] = k
+					}
+				case *coreplist.PlistArray:
+					names = e.Items
+				case string: // Python iterates its letters: none ends in .kext
+				default:
+					return nil, fmt.Errorf("the System's old OCLP record lists %q in a form OCLP does not write", folder)
+				}
+				for _, n := range names {
+					name, ok := n.(string)
+					if !ok {
+						return nil, fmt.Errorf("the System's old OCLP record lists a name in %q that is no text", folder)
+					}
+					if !strings.HasSuffix(name, ".kext") {
+						continue
+					}
+					// Python would join an absolute name or one with .. outside Data, and delete it there
+					if !fs.ValidPath(path.Clean(name)) || slices.Contains(strings.Split(name, "/"), "..") || strings.HasPrefix(name, "/") {
+						return nil, fmt.Errorf("the System's old OCLP record names %q, which is not inside Data's Library/Extensions", name)
+					}
+					out = append(out, path.Join("Library/Extensions", name))
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func buildRecordPlist(profile, build *pyjson.Object, id target, now func() time.Time) ([]byte, error) {
+	if now == nil {
+		now = time.Now
+	}
+	t := now()
+	patched := t.Format("2006-01-02T15:04:05") // datetime.now().isoformat(): microseconds when there are any
+	if us := t.Nanosecond() / 1000; us != 0 {
+		patched += fmt.Sprintf(".%06d", us)
+	}
+	oclp, _ := profile.Get("oclp_version").(string)
+	psp, _ := profile.Get("psp_version").(string)
+	if oclp == "" || psp == "" {
+		return nil, errors.New("the hardware map names no OCLP or PatcherSupportPkg version")
+	}
+	d := &coreplist.PlistDict{}
+	for _, kv := range []struct {
+		k string
+		v any
+	}{
+		{"OpenCore Legacy Patcher", "v" + oclp}, {"PatcherSupportPkg", "v" + psp}, {"Time Patched", patched},
+		{"OCLP Source Commit", profile.Get("source_commit")},
+		{"OS Version", fmt.Sprintf("%d.%d (%s)", id.major, id.minor, id.build)},
+		{"Hardware Donor Policy", profile.Get("donor_policy")}, {"Custom Signature", build.Get("psp_custom_signature")},
+		{"Kernel Debug Kit Used", "Explicit external donor stage; see image build record"},
+		{"Metal Library Used", "Explicit static PSP hardware map"},
+	} {
+		v, err := plistOf(kv.v)
+		if err != nil {
+			return nil, fmt.Errorf("OCLP's record, %s: %w", kv.k, err)
+		}
+		d.Set(kv.k, v)
+	}
+	patches := profile.Obj("patches")
+	if patches == nil {
+		return nil, errors.New("the hardware map has no patch sets")
+	}
+	for k, v := range patches.All() {
+		p, err := plistOf(v)
+		if err != nil {
+			return nil, fmt.Errorf("OCLP's record, %s: %w", k, err)
+		}
+		d.Set(k, p)
+	}
+	return coreplist.WritePlist(d, false)
+}
+
+// plistOf is a JSON value of the overlay as plistlib writes it.
+func plistOf(v any) (any, error) {
+	switch v := v.(type) {
+	case string, bool:
+		return v, nil
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, nil
+		}
+		return v.Float64()
+	case []any:
+		a := &coreplist.PlistArray{}
+		for _, x := range v {
+			p, err := plistOf(x)
+			if err != nil {
+				return nil, err
+			}
+			a.Items = append(a.Items, p)
+		}
+		return a, nil
+	case *pyjson.Object:
+		d := &coreplist.PlistDict{}
+		for k, x := range v.All() {
+			p, err := plistOf(x)
+			if err != nil {
+				return nil, err
+			}
+			d.Set(k, p)
+		}
+		return d, nil
+	}
+	return nil, fmt.Errorf("%v cannot be in a property list", v)
+}

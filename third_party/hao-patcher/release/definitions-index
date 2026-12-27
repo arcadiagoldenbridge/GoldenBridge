@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keep paths relative to the caller while using the checkout's verifier.
+set -eu
+top=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+go -C "$top" build -mod=readonly -o "$tmp/hao-patch" ./cmd/hao-patch
+"$tmp/hao-patch" definitions-index --top "$top" "$@"

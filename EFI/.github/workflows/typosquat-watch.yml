@@ -1,0 +1,146 @@
+name: Typosquat watch
+
+on:
+  schedule:
+    - cron: "17 4 * * *"   # daily, 04:17 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report findings, don't open any issues"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: typosquat-watch
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: windows-latest
+    # A failure here doesn't fail the run on its own: the Linux fallback job below takes over, and
+    # the run fails only if that fails too
+    continue-on-error: true
+    outputs:
+      done: ${{ steps.done.outputs.done }}
+    env: &env
+      PYTHONUTF8: "1"   # Windows defaults to cp1252 for files and pipes
+    # Release assets of copies are downloaded to check them (see RELEASE_ASSET_MAX_MB) and copies are
+    # scanned for malware (see MALWARE_SCANS_PER_RUN); results are kept in the tracker, so later runs
+    # only download and scan what's new or changed
+    timeout-minutes: 120
+    steps: &steps
+      # Windows runners check out text files with CRLF line endings; keep them as committed
+      # (malware_tree_scan.js reads its rules from malware-scan.yml line by line)
+      - name: Keep line endings as committed
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # ClamAV for the malware scan (lookalike_malware.py). Windows runners can't run the Linux
+      # clamav/clamav image that clamav_tree_scan.sh uses, so it's installed natively there (on the
+      # Linux fallback this does nothing). If it fails, the watch still runs and every repository
+      # keeps its last malware scan result.
+      - name: Install ClamAV
+        uses: ./.github/actions/setup-clamav
+        continue-on-error: true
+
+      # Results of the fork checks (malicious_forks.py), so later runs only check forks that changed.
+      # Losing it only means the forks are checked again, a few per run.
+      - name: Restore the fork check results
+        uses: actions/cache/restore@v4
+        with:
+          path: .fork-watch-cache
+          key: fork-watch-bridgepatcher-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: fork-watch-bridgepatcher-
+          enableCrossOsArchive: true
+
+      - name: Scan for typosquatting copies
+        env:
+          # Optional: a classic PAT with the public_repo scope lets the workflow
+          # also open issues on the copies. Without it, the built-in token is used
+          # and copies are only tracked in this repo.
+          GH_TOKEN: ${{ secrets.TYPOSQUAT_PAT || github.token }}
+          HAS_PAT: ${{ secrets.TYPOSQUAT_PAT != '' }}
+          ORIGINAL_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+          MAX_DISTANCE: "2"            # max typo distance that still counts as a squat
+          FINGERPRINT_COMMITS: "20"    # how many of your commits to look for in copies
+          # Repos that look unintentional get a rename request with name ideas (when their issues are
+          # enabled; checked again on later runs if they turn them on). Repos that look malicious
+          # aren't contacted ("true" would post a notice for their users instead): report those.
+          # Either way, every copy of this project's code gets a license violation issue (once).
+          CONTACT_SUSPICIOUS: "false"
+          # Copies with issues disabled get the rename request as a comment on their newest commit
+          # (GitHub notifies the repository's owner); "false" only lists them
+          CONTACT_VIA_COMMIT: "true"
+          ALLOWLIST: ""                # space-separated owner/repo names to ignore
+          # Former names of the project: copies still named like these count as typosquats
+          ALIASES: "OpenCore-Legacy-Patcher-T2 OCLP-T2"
+          # A copy still breaking the license this many days after its license notice, while its
+          # owner has put the notice aside (one of these labels or GitHub Project statuses, or closed
+          # it without a fix), counts as malicious: listed as such and asked to take the repo down.
+          # Project statuses are only seen when TYPOSQUAT_PAT has the read:project scope.
+          LICENSE_IGNORED_DAYS: "5"
+          LICENSE_DEFERRED_MARKS: "backlog, icebox, on hold, later, someday, deferred, postponed, parked, wontfix, won't fix, not planned, no fix, ignore, ignored, invalid, stale, low priority, priority low"
+          # The .pkg and .zip assets of a copy's latest RELEASE_CHECKS releases are read (up to
+          # RELEASE_ASSET_MAX_MB each, at most RELEASE_ASSET_BUDGET_GB per run; the rest waits for the
+          # next run) and the app inside is checked: if it has another version than the code at the
+          # release's tag or than the release claims, or wasn't built from that code, the copy counts
+          # as malicious. Assets already checked aren't downloaded again.
+          RELEASE_CHECKS: "2"
+          RELEASE_ASSET_MAX_MB: "2048"
+          RELEASE_ASSET_BUDGET_GB: "20"
+          # Malware scan (lookalike_malware.py): the default branch and the assets of the latest
+          # MALWARE_RELEASES release(s) of each listed repository go through ClamAV and this project's own
+          # malware checks (installers unpacked first). Malware there marks it as malicious. At most
+          # MALWARE_SCANS_PER_RUN repositories are scanned per run (MALWARE_ASSET_BUDGET_GB downloaded);
+          # a scan is reused until the repository or its release changes, or for MALWARE_RESCAN_DAYS days
+          # (ClamAV learns new signatures every day).
+          MALWARE_SCANS_PER_RUN: "5"
+          MALWARE_RELEASES: "1"
+          MALWARE_ASSET_BUDGET_GB: "8"
+          MALWARE_RESCAN_DAYS: "7"
+          # Malicious forks (malicious_forks.py): every fork of this repository (forks of forks too)
+          # with releases or pushes of its own is checked for malware, releases that hide what they
+          # are, and a README that misleads (download links or false claims the original's README
+          # doesn't have). Malicious ones are listed in the tracker issue; nobody is contacted. Forks
+          # whose website serves a fake 404 are listed by the Typosquat sites watch. Results are
+          # cached, so only forks that changed are checked again: at most FORK_CHECKS_PER_RUN per run
+          # (newest pushes first) and FORK_MALWARE_SCANS_PER_RUN malware scans on top of the above.
+          FORK_CHECKS_PER_RUN: "100"
+          FORK_MALWARE_SCANS_PER_RUN: "3"
+        run: python .github/scripts/typosquat_watch.py
+
+      - name: Save the fork check results
+        if: ${{ always() && hashFiles('.fork-watch-cache/*.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .fork-watch-cache
+          key: fork-watch-bridgepatcher-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          enableCrossOsArchive: true
+
+      - name: Mark the scan as done
+        id: done
+        shell: bash
+        run: echo "done=true" >> "$GITHUB_OUTPUT"
+
+  # Runs the same steps on Linux when the Windows job didn't finish: no Windows runner, a step
+  # failed there, or a website blocked it (SITE_BLOCK_FALLBACK). Running again is safe: like every
+  # scheduled run, it re-scans and the tracker skips what's already filed.
+  scan-linux-fallback:
+    needs: scan
+    if: ${{ !cancelled() && needs.scan.result != 'skipped' && needs.scan.outputs.done != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: *env
+    steps: *steps

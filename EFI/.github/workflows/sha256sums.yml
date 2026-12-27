@@ -1,0 +1,358 @@
+name: Publish SHA256SUMS
+
+# Generates a single SHA256SUMS file covering every asset attached to a release
+# and uploads it back to that same release - unattended.
+#
+# GitHub fires no event when an asset is uploaded, only when the release itself is
+# published or edited. So this runs on these paths:
+#   1. when "CI - Build BridgePatcher" (build-release.yml) finishes a release build
+#      that uploaded its packages, also through the x64 fallback (see build-uploaded).
+#      That build is started by the same "published" event and uploads the packages,
+#      so the release events themselves fire long before the packages exist (the build
+#      waits for its gate and a macOS runner first) and aren't used for publishing.
+#   2. release "edited" events, so edited release notes get their checksums back. The
+#      asset list must still stop growing before hashing starts.
+#   3. a cron sweep that backfills any recent release still missing SHA256SUMS,
+#      which covers uploads that arrive long after the release went live
+#
+# Hashing only starts once the installer, BridgePatcher.pkg, is attached. The
+# pre-rename name OpenCore-Patcher-T2.pkg is no longer built or accepted by the
+# updater, so it isn't waited for. A release that never gets BridgePatcher.pkg is
+# still hashed once its assets stop changing and MAX_WAIT_SECONDS has passed, with
+# a warning.
+#
+# SHA256SUMS is the only checksum file on releases. The old certificates.txt is no
+# longer built or uploaded; the in-app updater only falls back to it for older
+# releases that still carry one.
+#
+# SHA256SUMS is regenerated whenever the assets change, so on its own it would also
+# vouch for a replaced (e.g. malicious) package. The same checksums are therefore
+# also recorded by .github/scripts/record_checksums.py:
+#   - in CHECKSUMS.md on the default branch, append-only: a checksum is never changed
+#     or removed, and git history shows when it was first recorded. If an asset's
+#     SHA256 later differs from the first one, the new one is added under a warning
+#     and this workflow fails, so the maintainer gets notified.
+#   - in the release notes, under "## Asset Information". The in-app updater shows
+#     them below the changelog, without that heading (updates.py,
+#     changelog_from_release_notes()).
+# The "all-releases" job does this for every release, not only recent ones, using the
+# SHA256 GitHub computed when each asset was uploaded (nothing is downloaded). That
+# backfills releases published before this was added, compares any published
+# SHA256SUMS / certificates.txt with the actual files, and keeps watching old
+# releases for replaced files. It also runs once when this workflow or the script
+# changes on main.
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/sha256sums.yml, .github/scripts/record_checksums.py]
+  workflow_run:
+    workflows: ["CI - Build BridgePatcher"]
+    types: [completed]
+  release:
+    types: [edited]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to scan recent releases)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+# Runs after a non-release build skip every job; they get a group of their own so they
+# can't replace a pending run of another group.
+concurrency:
+  group: sha256sums-${{ github.event.release.tag_name || (github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'release' && github.event.workflow_run.head_branch || format('build-{0}', github.run_id))) || inputs.tag || 'scan' }}
+  cancel-in-progress: false
+
+jobs:
+  # After a release build: did it upload its packages? The run's conclusion can't tell.
+  # When the arm64 build is cancelled (or fails) and the x64 fallback builds and uploads
+  # everything, the run still ends as "failure" or "cancelled", because only a failure
+  # of the arm64 job is ignored (continue-on-error), not a cancellation. So the jobs of
+  # that run attempt are checked: a build job whose "Upload packages to Release" step
+  # succeeded means the packages are on the release. A successful run also counts (the
+  # build may have been skipped because the release already had its packages).
+  build-uploaded:
+    name: Check if the release build uploaded its packages
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read   # list the jobs of the build run
+    outputs:
+      uploaded: ${{ steps.check.outputs.uploaded }}
+    steps:
+      - name: Check the build run's jobs
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+          if [ "$CONCLUSION" = "success" ]; then
+            echo "Build run $RUN_ID succeeded."
+            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          UPLOADED_BY="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(any(.steps[]?; .name == "Upload packages to Release" and .conclusion == "success")) | .name')"
+          if [ -n "$UPLOADED_BY" ]; then
+            echo "Build run $RUN_ID ended as $CONCLUSION, but its packages were uploaded by: $UPLOADED_BY"
+            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Build run $RUN_ID ended as $CONCLUSION and no job uploaded packages - nothing to hash."
+            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sha256sums:
+    # On push only the all-releases job runs (no downloads needed). After a build, only
+    # a release build that uploaded its packages has something to hash (see
+    # build-uploaded above); a build that didn't takes the release down (build-release.yml).
+    needs: build-uploaded
+    if: >-
+      always() && github.event_name != 'push' &&
+      (github.event_name != 'workflow_run' || needs.build-uploaded.outputs.uploaded == 'true')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Asset list must stay unchanged across one poll before hashing starts.
+      SETTLE_SECONDS: "60"
+      MAX_WAIT_SECONDS: "1200"
+      # Cron sweep only looks at releases this recent, to avoid re-downloading
+      # the whole release history on every run.
+      SCAN_DAYS: "7"
+      SCAN_LIMIT: "10"
+      # Installer packages. Space separated, no spaces in names.
+      INSTALLER_ASSETS: "BridgePatcher.pkg"
+      PRIMARY_INSTALLER: "BridgePatcher.pkg"
+    steps:
+      - name: Find default branch
+        id: repo
+        run: echo "branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" >> "$GITHUB_OUTPUT"
+
+      # CHECKSUMS.md is committed to the default branch, and the recording script is
+      # taken from there too (a release's own tag may predate it). Full history so the
+      # release notes can link the commit that first recorded a release.
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.repo.outputs.branch }}
+          path: repo
+          fetch-depth: 0
+
+      - name: Determine target releases
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          # For a run started by a release event, head_branch is the release's tag.
+          BUILD_TAG: ${{ github.event.workflow_run.head_branch }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${BUILD_TAG:-${INPUT_TAG:-}}}"
+          if [ -n "$TAG" ]; then
+            printf '%s\n' "$TAG" > tags.txt
+          else
+            CUTOFF="$(date -u -d "-${SCAN_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
+            gh release list --repo "$GITHUB_REPOSITORY" --limit "$SCAN_LIMIT" \
+              --json tagName,publishedAt,isDraft \
+              --jq "[.[] | select(.isDraft == false) | select(.publishedAt >= \"$CUTOFF\")] | .[].tagName" \
+              > tags.txt
+          fi
+          echo "Target releases:"
+          cat tags.txt
+
+      - name: Generate and upload SHA256SUMS, record checksums
+        run: |
+          set -euo pipefail
+          CHANGED=0
+          MISMATCH=0
+          FAILED=0
+
+          process() {
+            TAG="$1"
+            echo "::group::$TAG"
+
+            # Wait until an installer is attached and the asset count stops
+            # changing. Protects against the release being published before the
+            # pkgs finish uploading.
+            PREV=-1
+            WAITED=0
+            while true; do
+              NAMES="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[] | select(.name != "SHA256SUMS") | .name')"
+              COUNT="$(printf '%s\n' "$NAMES" | grep -c . || true)"
+              FOUND=""
+              for pkg in $INSTALLER_ASSETS; do
+                if printf '%s\n' "$NAMES" | grep -qxF "$pkg"; then
+                  FOUND="$FOUND $pkg"
+                fi
+              done
+              if [ "$COUNT" -gt 0 ] && [ "$COUNT" -eq "$PREV" ]; then
+                if [ -n "$FOUND" ]; then
+                  break
+                fi
+                if [ "$WAITED" -ge "$MAX_WAIT_SECONDS" ]; then
+                  echo "::warning::$TAG has no installer ($INSTALLER_ASSETS) - hashing its $COUNT asset(s) anyway."
+                  break
+                fi
+              fi
+              if [ "$WAITED" -ge "$MAX_WAIT_SECONDS" ]; then
+                echo "Timed out waiting for assets on $TAG (currently $COUNT) - the cron sweep will retry."
+                echo "::endgroup::"
+                return 0
+              fi
+              PREV="$COUNT"
+              sleep "$SETTLE_SECONDS"
+              WAITED=$((WAITED + SETTLE_SECONDS))
+            done
+
+            rm -rf work
+            mkdir -p work
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir work --clobber
+
+            if [ -f work/SHA256SUMS ]; then
+              mv work/SHA256SUMS existing.txt
+            else
+              rm -f existing.txt
+            fi
+
+            (cd work && LC_ALL=C find . -maxdepth 1 -type f -printf '%P\n' \
+              | LC_ALL=C sort \
+              | xargs -d '\n' -r sha256sum) > SHA256SUMS
+
+            # Every installer on the release must be covered
+            for pkg in $FOUND; do
+              if ! awk -v f="$pkg" '$2 == f { found = 1 } END { exit !found }' SHA256SUMS; then
+                echo "::error::$pkg is attached to $TAG but missing from SHA256SUMS."
+                exit 1
+              fi
+            done
+            case " $FOUND " in
+              *" $PRIMARY_INSTALLER "*) ;;
+              *" "*[a-zA-Z]*) echo "::notice::$TAG has no $PRIMARY_INSTALLER, only:$FOUND" ;;
+            esac
+
+            if [ ! -s SHA256SUMS ]; then
+              echo "Nothing to hash for $TAG."
+            elif [ -f existing.txt ] && cmp -s existing.txt SHA256SUMS; then
+              echo "SHA256SUMS already up to date for $TAG."
+            else
+              cat SHA256SUMS
+              gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+            fi
+
+            # Append-only record in CHECKSUMS.md and the release notes (see the top of this file)
+            if [ -s SHA256SUMS ]; then
+              rc=0
+              python3 -I repo/.github/scripts/record_checksums.py \
+                --tag "$TAG" --sums SHA256SUMS --checkout repo \
+                --check-file SHA256SUMS --check-file certificates.txt || rc=$?
+              case "$rc" in
+                0) ;;
+                3) CHANGED=1 ;;
+                5) MISMATCH=1 ;;
+                *) FAILED=1 ;;
+              esac
+            fi
+
+            rm -rf work existing.txt SHA256SUMS
+            echo "::endgroup::"
+          }
+
+          while read -r t; do
+            [ -n "$t" ] && process "$t"
+          done < tags.txt
+
+          if [ "$CHANGED" -ne 0 ]; then
+            echo "::error::A release asset was replaced after its checksum was first recorded - see the errors above and CHECKSUMS.md."
+            exit 1
+          fi
+          if [ "$MISMATCH" -ne 0 ]; then
+            echo "::error::A published checksum file disagrees with a release asset - see the errors above."
+            exit 1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Recording checksums failed for at least one release - see the errors above."
+            exit 1
+          fi
+
+  all-releases:
+    # A tag-specific run only concerns that release; the job above handles it.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Find default branch
+        id: repo
+        run: echo "branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.repo.outputs.branch }}
+          path: repo
+          fetch-depth: 0
+
+      - name: Record checksums of every release
+        run: |
+          set -euo pipefail
+          CHANGED=0
+          MISMATCH=0
+          FAILED=0
+          SCRIPT=repo/.github/scripts/record_checksums.py
+
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name' | tac > tags.txt  # oldest first: each new release goes on top
+          echo "Releases:"
+          cat tags.txt
+
+          while read -r TAG; do
+            [ -n "$TAG" ] || continue
+            echo "::group::$TAG"
+            # SHA256SUMS is regenerated when assets change, so it isn't recorded itself;
+            # it is compared with the actual files instead.
+            rc=0
+            python3 -I "$SCRIPT" --tag "$TAG" --from-digests --checkout repo --skip SHA256SUMS \
+              --check-file SHA256SUMS --check-file certificates.txt || rc=$?
+            if [ "$rc" -eq 4 ]; then
+              # Assets uploaded before GitHub computed checksums: download and hash them.
+              rm -rf work && mkdir work
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir work --clobber
+              rm -f work/SHA256SUMS
+              (cd work && LC_ALL=C find . -maxdepth 1 -type f -printf '%P\n' \
+                | LC_ALL=C sort | xargs -d '\n' -r sha256sum) > sums.txt
+              rc=0
+              python3 -I "$SCRIPT" --tag "$TAG" --sums sums.txt --checkout repo \
+                --check-file SHA256SUMS --check-file certificates.txt || rc=$?
+              rm -rf work sums.txt
+            fi
+            case "$rc" in
+              0) ;;
+              3) CHANGED=1 ;;
+              5) MISMATCH=1 ;;
+              *) FAILED=1 ;;
+            esac
+            echo "::endgroup::"
+          done < tags.txt
+
+          if [ "$CHANGED" -ne 0 ]; then
+            echo "::error::A release asset was replaced after its checksum was first recorded - see the errors above and CHECKSUMS.md."
+            exit 1
+          fi
+          if [ "$MISMATCH" -ne 0 ]; then
+            echo "::error::A published checksum file disagrees with a release asset - see the errors above."
+            exit 1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Recording checksums failed for at least one release - see the errors above."
+            exit 1
+          fi

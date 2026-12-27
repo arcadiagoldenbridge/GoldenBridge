@@ -1,0 +1,36 @@
+ hao  Make installer                                                                                             v0.0.1 
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+                       │ ▸ Mac ──── ○ Drive ──── ○ Plan ──── ○ Make ──── ○ Done                                         
+▌ Make installer       │                                                                                                
+  Images               │                                                                                                
+  NetBoot              │   This Mac                Release                 For                    Time                  
+                       │   812 GB free             v0.0.1                  MacBookPro9,2          about 25 min          
+  Configure            │   ✓ needs 72 GB           ✓ signed                ✓ tested               44 GB to download     
+  Update               │                                                                                                
+                       │                                                                                                
+                       │                                                                                                
+                       │   Which Mac will run macOS 27?                                                                 
+                       │   ▌ MacBook Pro (13-inch, Mid 2012) · MacBookPro9,2                                            
+                       │     Another Intel Mac, by its Model Identifier                                                 
+                       │                                                                                                
+                       │   What this Mac gets                                                                           
+                       │   ✓ Graphics    Intel Ivy Bridge                                                               
+                       │   ✓ Wi-Fi       drivers in the release                                                         
+                       │   ✗ Audio       not supported                                                                  
+                       │                                                                                                
+                       │   Model Identifier                                                                             
+                       │   On the Mac it is for: Apple menu, About This Mac, More Info,                                 
+                       │   System Report.                                                                               
+                       │                                                                                                
+                       │                                                                                                
+                       │                                                                                                
+                       │   The image for MacBookPro9,2                                                       41.4 GB    
+                       │       ███ █ █ █████ █ █████████████ ███████ ████████████████████████████████████████████ ██    
+                       │                                                                                                
+                       │                                                                                                
+                       │                                                                                                
+                       │                                                                                                
+                       │                                                                                                
+                       │  enter   choose this Mac   then the USB drive                                                  
+ ■■■■ hao              │                                                                                                
+ The installer will carry one                                                                                           

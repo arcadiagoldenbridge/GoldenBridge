@@ -1,0 +1,46 @@
+{
+  "schema": 3,
+  "id": "generic-skip-hello",
+  "version": 1,
+  "summary": "The generic model has no Metal device (software graphics). Language Chooser's first-boot **hello** draws only through",
+  "status": "experimental",
+  "pack": "generic",
+  "stage": "post",
+  "order_group": "image",
+  "order_rank": 470,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "declarative target paths valid for stage post"
+    }
+  ],
+  "effects": [
+    "delta:data"
+  ],
+  "states": [
+    "post-snapshot"
+  ],
+  "provides": [
+    "patch:generic-skip-hello"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "install": [
+    {
+      "to": "Library/LaunchDaemons/local.hao.skip-hello.plist",
+      "from": "file:patches/metal/files/generic-skip-hello/local.hao.skip-hello.plist",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/metal/files/generic-skip-hello/local.hao.skip-hello.plist",
+        "note": "launchd daemon (root 644, Data volume): touches /private/tmp/.skipHello at every boot, so Language Chooser shows its language list without the Metal hello"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    }
+  ]
+}

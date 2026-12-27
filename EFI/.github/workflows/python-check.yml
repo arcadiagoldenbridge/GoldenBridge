@@ -1,0 +1,616 @@
+name: Check Python for errors
+
+# Fails when a change adds Python code that cannot run:
+#   - syntax errors (SyntaxError, IndentationError, TabError)
+#   - undefined names (NameError) and other pyflakes errors
+#   - relative imports of modules or names that don't exist (ImportError)
+# Style warnings (unused imports/variables etc.) are ignored.
+#
+# On PRs only problems the PR introduces fail the check; anything already
+# broken on main is listed separately in the PR comment but doesn't fail it.
+#
+# On main (every push, plus once a week) the whole project is checked,
+# including warnings, and the results are kept in one tracking issue
+# ("Python check: problems on main"). The issue is updated on every run and
+# closed automatically once main is clean.
+#
+# PRs use pull_request_target so the comment works for PRs from forks too.
+# That runs THIS file and the check script from the base branch: a PR cannot
+# change the check. The PR's code is fetched into pr/ only to be parsed -
+# nothing from it is imported or executed.
+
+on:
+  # No `paths` filter for PRs: with one, a PR that doesn't touch Python never
+  # gets a check at all (nothing shows up on the PR, and a required check would
+  # wait forever). The check is cheap and only fails on problems the PR adds.
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+    paths:
+      - "**.py"
+      - "**.command"
+      - ".github/workflows/python-check.yml"
+      - ".github/scripts/check_python.py"
+      - "!.bridgepatcher-venv/**"
+  schedule:
+    - cron: "0 6 * * 1"   # Mondays 06:00 UTC
+  workflow_dispatch:
+  # "/ai-fix" in a comment on the tracking issue runs the auto-fix job on demand
+  # (only for the owner, members and collaborators - see the job's `if`).
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+# Each comment gets its own group: every comment on any issue starts this
+# workflow (most are skipped right away), and they must not cancel push runs
+# or a running /ai-fix.
+# Runs from other branches (manual dispatches) share ONE group instead of one per
+# branch, so starting this on many branches at once can't fan out into parallel runs.
+concurrency:
+  group: python-check-${{ github.event_name == 'issue_comment' && format('comment-{0}', github.event.comment.id) || github.event.pull_request.number || ((github.ref == 'refs/heads/main' || github.ref_type == 'tag') && github.ref) || 'other-branches' }}
+  cancel-in-progress: true
+
+jobs:
+  python-check:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      # On pull_request_target this checks out the BASE branch (trusted code).
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The PR's code, as data only. Never run anything from pr/.
+      # Plain git instead of actions/checkout: checkout refuses fork code under
+      # pull_request_target ("pwn request" guard). pr/ is only parsed by the
+      # check script from the base branch, so the guard's risk doesn't apply -
+      # but don't opt out with allow-unsafe-pr-checkout, keep it data-only.
+      # Fetched from the base repo's refs/pull/<n>/head, so it also works when
+      # the fork is gone; no credentials are stored in pr/.
+      - name: Fetch PR code (data only)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git init -q pr
+          git -C pr fetch -q --no-tags --depth=1 \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head"
+          fetched=$(git -C pr rev-parse refs/remotes/pr/head)
+          if [ "$fetched" != "$HEAD_SHA" ]; then
+            # PR got a new push in the meantime - its own run checks that one
+            echo "PR head is now $fetched, expected $HEAD_SHA - fetching the expected commit"
+            git -C pr fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$HEAD_SHA"
+            fetched=$HEAD_SHA
+          fi
+          git -C pr -c advice.detachedHead=false checkout -q "$fetched"
+
+      # The Python the app is built with, so the check parses code the way it will run
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install pyflakes
+        run: python3 -m pip install --quiet --disable-pip-version-check pyflakes==4.0.1
+
+      - name: Check Python
+        id: check
+        run: |
+          set +e
+          # Base copy without pr/ so the baseline doesn't scan the PR twice
+          mkdir -p "$RUNNER_TEMP/base"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/base"
+          python3 .github/scripts/check_python.py --root pr --baseline "$RUNNER_TEMP/base" \
+            --json "$RUNNER_TEMP/result.json" --known-json "$RUNNER_TEMP/known.json"
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on the PR
+        uses: actions/github-script@v8
+        env:
+          CHECK_RC: ${{ steps.check.outputs.rc }}
+        with:
+          script: |
+            const fs = require('fs');
+            const MARKER = '<!-- python-check-bot -->';
+            const MAX = 30;
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const failed = process.env.CHECK_RC !== '0';
+            const short = pr.head.sha.slice(0, 7);
+
+            // Only our own comments - anybody can paste the marker into a comment
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 });
+            const existing = comments.find(c => c.body && c.body.includes(MARKER) && c.user && c.user.type === 'Bot' && c.user.login === 'github-actions[bot]');
+
+            // Problems that are already broken on main (and still in this PR)
+            let known = [];
+            try { known = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/known.json`, 'utf8')).filter(p => p.severity === 'error'); } catch {}
+            const baseUrl = `${context.payload.repository.html_url}/blob/${pr.base.sha}`;
+            const escK = s => String(s).replace(/[|`<>]/g, c => ({ '|': '\\|', '`': "'", '<': '&lt;', '>': '&gt;' }[c]));
+            const knownSection = known.length
+              ? `\n\n<details><summary>ℹ️ Already broken on <code>main</code> - ${known.length} problem(s), not caused by this PR</summary>\n\n` +
+                `These don't fail this check. Fixing them here is welcome but optional.\n\n` +
+                `| Where | Problem |\n|---|---|\n` +
+                known.slice(0, MAX).map(p => `| [\`${escK(p.file)}:${p.line}\`](${baseUrl}/${encodeURI(p.file)}#L${p.line}) | ${escK(p.message)} |`).join('\n') +
+                (known.length > MAX ? `\n\n…and ${known.length - MAX} more.` : '') +
+                `\n</details>`
+              : '';
+
+            if (!failed) {
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body:
+                  `${MARKER}\n### ✅ Python check OK\n\n` +
+                  `No syntax errors or code that would fail at runtime anymore (checked at ${short}). Thanks!\n\n` +
+                  `<details><summary>Deutsch</summary>\n\nKeine Syntaxfehler oder Code mehr, der zur Laufzeit fehlschlagen würde (geprüft bei ${short}). Danke!\n</details>` + knownSection });
+              }
+              return;
+            }
+
+            let problems = [];
+            try { problems = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/result.json`, 'utf8')); } catch {}
+            const headUrl = `${pr.head.repo.html_url}/blob/${pr.head.sha}`;
+            const esc = s => String(s).replace(/[|`<>]/g, c => ({ '|': '\\|', '`': "'", '<': '&lt;', '>': '&gt;' }[c]));
+            const rows = problems.slice(0, MAX).map(p =>
+              `| [\`${esc(p.file)}:${p.line}\`](${headUrl}/${encodeURI(p.file)}#L${p.line}) | ${esc(p.message)} |`).join('\n');
+            const more = problems.length > MAX ? `\n\n…and ${problems.length - MAX} more - see the workflow log.` : '';
+            const table = problems.length
+              ? `| Where | Problem |\n|---|---|\n${rows}${more}`
+              : `The check failed but produced no details - see the workflow log.`;
+
+            const body =
+              `${MARKER}\n### ⚠️ Something's up with the Python code\n\n` +
+              `This PR (at ${short}) adds code that won't run - it would crash with a syntax error, ` +
+              `\`NameError\` or \`ImportError\` as soon as it's loaded or reached:\n\n` +
+              `${table}\n\n` +
+              `Only problems introduced by this PR are listed; anything already broken on \`main\` is ignored. ` +
+              `If an entry looks unrelated, merge the latest \`main\` into your branch. ` +
+              `This comment updates automatically on every push.\n\n` +
+              `<details><summary>Deutsch</summary>\n\n` +
+              `Dieser PR (bei ${short}) fügt Code hinzu, der nicht lauffähig ist - er würde beim Laden oder Erreichen mit einem Syntaxfehler, ` +
+              `\`NameError\` oder \`ImportError\` abstürzen (siehe Tabelle oben).\n\n` +
+              `Aufgeführt sind nur Fehler, die dieser PR neu einführt; was auf \`main\` schon kaputt ist, wird ignoriert. ` +
+              `Wirkt ein Eintrag unpassend, bitte den aktuellen \`main\` in den Branch mergen. ` +
+              `Dieser Kommentar aktualisiert sich bei jedem Push automatisch.\n</details>` + knownSection;
+
+            if (existing) await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
+
+      - name: Fail if problems were found
+        if: steps.check.outputs.rc != '0'
+        run: exit 1
+
+  # Whole-project report for main: errors + warnings, kept in one tracking issue.
+  main-report:
+    # Only for main: a manual run on another branch would otherwise file that
+    # branch's results in main's tracking issue.
+    if: >-
+      github.event_name != 'pull_request_target' && github.event_name != 'issue_comment' &&
+      github.ref == 'refs/heads/main'
+    # One run at a time, so two runs can't both create a tracking issue
+    concurrency:
+      group: python-check-main-report
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The Python the app is built with, so the check parses code the way it will run
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install pyflakes
+        run: python3 -m pip install --quiet --disable-pip-version-check pyflakes==4.0.1
+
+      - name: Check Python
+        id: check
+        run: |
+          set +e
+          python3 .github/scripts/check_python.py --root . --warnings --json "$RUNNER_TEMP/result.json"
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Update tracking issue
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('fs');
+            const MARKER = '<!-- python-check-main-report -->';
+            const TITLE = 'Python check: problems on main';
+            const MAX_ERRORS = 100, MAX_WARNINGS = 300;
+            const { owner, repo } = context.repo;
+            const sha = context.sha, short = sha.slice(0, 7);
+            const blob = `${context.payload.repository ? context.payload.repository.html_url : `https://github.com/${owner}/${repo}`}/blob/${sha}`;
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            let all = [];
+            try { all = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/result.json`, 'utf8')); } catch {}
+            const errors = all.filter(p => p.severity === 'error');
+            const warnings = all.filter(p => p.severity === 'warning');
+
+            const esc = s => String(s).replace(/[|`<>]/g, c => ({ '|': '\\|', '`': "'", '<': '&lt;', '>': '&gt;' }[c]));
+            const row = p => `| [\`${esc(p.file)}:${p.line}\`](${blob}/${encodeURI(p.file)}#L${p.line}) | ${esc(p.message)} |`;
+            const kind = msg => msg.replace(/^Warning: /, '').replace(/'[^']*'/g, '…').replace(/line \d+/g, 'line …');
+
+            // Only our own issues - anybody can paste the marker into an issue.
+            // Filtered here instead of with the API's `creator` filter, which
+            // sometimes returned nothing and led to duplicate reports (#587/#589).
+            const issues = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', per_page: 100 });
+            const ours = issues
+              .filter(i => !i.pull_request && i.user && i.user.login === 'github-actions[bot]' && i.body && i.body.includes(MARKER))
+              .sort((a, b) => b.number - a.number);
+            const existing = ours[0];
+            const close = async (n, text, reason) => {
+              await github.rest.issues.createComment({ owner, repo, issue_number: n, body: text });
+              await github.rest.issues.update({ owner, repo, issue_number: n, state: 'closed', state_reason: reason });
+            };
+            // Older duplicates: keep only the newest report open
+            for (const dup of ours.slice(1))
+              await close(dup.number, `Duplicate of #${existing.number}, which has the current report. / Duplikat von #${existing.number}.`, 'not_planned');
+
+            if (!errors.length && !warnings.length) {
+              if (existing)
+                await close(existing.number, `✅ main is clean as of ${short} - no errors or warnings left. Closing. / main ist bei ${short} sauber - keine Fehler oder Warnungen mehr. Wird geschlossen.`, 'completed');
+              return;
+            }
+
+            // Warnings: summary by kind, then the full list
+            const byKind = new Map();
+            for (const w of warnings) byKind.set(kind(w.message), (byKind.get(kind(w.message)) || 0) + 1);
+            const summary = [...byKind.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `| ${n} | ${esc(k)} |`).join('\n');
+
+            let body =
+              `${MARKER}\n` +
+              `Automatic report of everything the Python check finds on \`main\` (at ${short}, [run](${run})). ` +
+              `Updated on every push to \`main\` and every Monday; closed automatically once \`main\` is clean.\n\n` +
+              `<details><summary>Deutsch</summary>\n\nAutomatischer Bericht über alles, was der Python-Check auf \`main\` findet (bei ${short}). ` +
+              `Wird bei jedem Push auf \`main\` und jeden Montag aktualisiert und automatisch geschlossen, sobald \`main\` sauber ist. ` +
+              `**Fehler** stürzen beim Ausführen ab und sollten zuerst behoben werden; **Warnungen** sind Aufräumarbeiten, die oft auf echte Bugs hinweisen.\n</details>\n\n` +
+              `**${errors.length} error(s)**, ${warnings.length} warning(s)\n\n`;
+
+            body += `## Errors - code that crashes when it runs\n\n` + (errors.length
+              ? `| Where | Problem |\n|---|---|\n${errors.slice(0, MAX_ERRORS).map(row).join('\n')}` +
+                (errors.length > MAX_ERRORS ? `\n\n…and ${errors.length - MAX_ERRORS} more - see the [run log](${run}).` : '')
+              : `None 🎉`) + `\n\n`;
+
+            if (warnings.length) {
+              body += `## Warnings - cleanup, often hiding real bugs\n\n` +
+                `| Count | Kind |\n|---|---|\n${summary}\n\n` +
+                `<details><summary>All ${warnings.length} warning(s)</summary>\n\n` +
+                `| Where | Problem |\n|---|---|\n${warnings.slice(0, MAX_WARNINGS).map(row).join('\n')}` +
+                (warnings.length > MAX_WARNINGS ? `\n\n…and ${warnings.length - MAX_WARNINGS} more - see the [run log](${run}).` : '') +
+                `\n</details>\n`;
+            }
+
+            if (body.length > 65000) body = body.slice(0, 64000) + `\n\n…truncated - see the [run log](${run}).`;
+
+            if (existing) await github.rest.issues.update({ owner, repo, issue_number: existing.number, title: TITLE, body });
+            else await github.rest.issues.create({ owner, repo, title: TITLE, body });
+
+      - name: Fail if main has errors
+        if: steps.check.outputs.rc != '0'
+        run: exit 1
+
+  # Opens (or updates) one PR with fixes for whatever can be fixed safely on
+  # main. Never runs for PRs, so it only ever touches trusted main code.
+  #   - Warnings with a mechanical, behaviour-preserving fix are fixed by ruff:
+  #       F401  unused import                  -> removed (not in __init__.py:
+  #             ruff treats those as possible re-exports and leaves them alone;
+  #             if another module still imported the name from here, the
+  #             re-check below sees the new ImportError and nothing is pushed)
+  #       F541  f-string without placeholders  -> plain string
+  #       F632  `is` / `is not` with a literal -> `==` / `!=`
+  #       W605  invalid escape sequence        -> raw string / escaped backslash
+  #   - Syntax errors (SyntaxError, IndentationError, TabError) are repaired by
+  #     .github/scripts/ai_syntax_fix.py with Claude, if the ANTHROPIC_API_KEY
+  #     secret is set (small search/replace edits only, re-checked, rolled back
+  #     if the file still doesn't parse).
+  #   - All other errors still left (NameError, ImportError, ... - and syntax
+  #     errors, when ANTHROPIC_API_KEY isn't set) are fixed by
+  #     .github/scripts/ai_python_fix.py with a free GitHub Models model
+  #     (GITHUB_TOKEN with `models: read`), or Gemini (free GEMINI_API_KEY
+  #     secret) when GitHub Models doesn't answer. Only small edits in the
+  #     file that has the error; an edit is kept only if it removes one of that
+  #     file's errors and adds none anywhere, otherwise the file is restored.
+  #   - Both AI fixers get the project's rules for AI assistants in their
+  #     system prompt: AGENTS.md and .claude/skills/code-style/SKILL.md (or
+  #     .agents/skills/code-style/SKILL.md) - Claude the full files, the free
+  #     GitHub Models tier an excerpt (see ai_check_fix.project_guidance).
+  #     Neither ever edits files under .github/.
+  # What can't be fixed safely stays in the tracking issue above.
+  #
+  # Before anything is pushed, the whole project is checked again; if the fixes
+  # would add a single new error, nothing is pushed. The result always goes into
+  # a PR on the branch auto-fix/python-check for review - never straight to main.
+  # When main no longer needs any fixes, an open auto-fix PR is closed.
+  # Reviews are requested from the repo variable AUTO_FIX_REVIEWERS
+  # (space-separated logins, default: gandolf243).
+  #
+  # Needs "Allow GitHub Actions to create and approve pull requests" in
+  # Settings > Actions > General. PRs opened with GITHUB_TOKEN don't trigger
+  # other workflows, so the checks don't run on the auto-fix PR itself - the
+  # fixes are verified here instead.
+  auto-fix:
+    # On comments: only "/ai-fix" on the bot's own tracking issue, and only from
+    # people who can push anyway - anyone else's comment is ignored.
+    # Only from main (comment events always run on main): a manual run on any
+    # other branch would still fix main, so N branches meant N parallel AI runs
+    # force-pushing the same fix branch.
+    if: >-
+      github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && (
+        github.event_name != 'issue_comment' || (
+          !github.event.issue.pull_request &&
+          github.event.issue.state == 'open' &&
+          github.event.issue.user.login == 'github-actions[bot]' &&
+          contains(github.event.issue.body, '<!-- python-check-main-report -->') &&
+          startsWith(github.event.comment.body, '/ai-fix') &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+    # One auto-fix at a time across push, schedule, dispatch and every /ai-fix
+    # comment: they all fix main and force-push the same branch.
+    concurrency:
+      group: python-check-auto-fix
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      models: read
+    env:
+      FIX_BRANCH: auto-fix/python-check
+      RUFF_RULES: F401,F541,F632,W605
+    steps:
+      # Credentials are kept so the fix branch can be pushed. Safe here: this job
+      # only runs on main/schedule/dispatch, and nothing from the repo is executed
+      # except the check scripts that live on main.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: true
+
+      - name: Acknowledge /ai-fix
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: gh api -X POST "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=rocket > /dev/null || true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install tools
+        run: python3 -m pip install --quiet --disable-pip-version-check pyflakes==4.0.1 ruff==0.16.10
+
+      # Trusted copies of the check and the fixers, taken BEFORE ruff or a model
+      # edits anything: every later step runs these, never the files in the tree.
+      - name: Copy the check and the fixers
+        run: |
+          s="$RUNNER_TEMP/scripts"; mkdir -p "$s"
+          cp .github/scripts/check_python.py .github/scripts/ai_check_fix.py \
+             .github/scripts/ai_python_fix.py .github/scripts/ai_syntax_fix.py "$s/"
+
+      - name: Check before fixing
+        run: |
+          set +e
+          python3 "$RUNNER_TEMP/scripts/check_python.py" --root . --warnings --json "$RUNNER_TEMP/before.json"
+          exit 0
+
+      - name: Fix warnings with ruff
+        run: |
+          # .command files are only Python when their shebang says so (same rule as check_python.py)
+          commands=()
+          while IFS= read -r f; do
+            head -n 1 "$f" | grep -qE '^#!.*\bpython' && commands+=("$f")
+          done < <(git ls-files '*.command')
+          # Findings before and after --fix: the difference is what ruff fixed. Its
+          # --fix output only lists what is LEFT, which is not what the PR changes.
+          ruff check --select "$RUFF_RULES" --exit-zero --output-format concise . "${commands[@]}" \
+            > "$RUNNER_TEMP/ruff_before.txt"
+          ruff check --select "$RUFF_RULES" --fix --exit-zero --output-format concise . "${commands[@]}" \
+            | tee "$RUNNER_TEMP/ruff.txt"
+          python3 - <<'PY'
+          import os, re
+          tmp = os.environ["RUNNER_TEMP"]
+          # "path:line:col: CODE message" - line numbers shift when lines are removed
+          key = lambda l: re.sub(r"^(.+?):\d+:\d+: ", r"\1: ", l)
+          read = lambda n: [l.rstrip("\n") for l in open(f"{tmp}/{n}") if re.match(r"^.+?:\d+:\d+: [A-Z]+\d+ ", l)]
+          left = {key(l) for l in read("ruff.txt")}
+          before = read("ruff_before.txt")
+          with open(f"{tmp}/ruff_fixed.txt", "w") as fh:
+              fh.writelines(l + "\n" for l in before if key(l) not in left)
+          with open(f"{tmp}/ruff_left.txt", "w") as fh:
+              fh.writelines(l + "\n" for l in read("ruff.txt"))
+          PY
+
+      - name: Repair syntax errors with Claude
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: claude-sonnet-5-5
+        run: |
+          python3 - <<'PY'
+          import json, os
+          tmp = os.environ["RUNNER_TEMP"]
+          try:
+              problems = json.load(open(f"{tmp}/before.json"))
+          except (OSError, ValueError):
+              problems = []
+          kinds = ("SyntaxError:", "IndentationError:", "TabError:")
+          with open(f"{tmp}/failures.jsonl", "w") as fh:
+              for p in problems:
+                  if p["severity"] == "error" and p["message"].startswith(kinds):
+                      fh.write(json.dumps({"file": p["file"], "kind": "python",
+                                           "error": f"line {p['line']}: {p['message']}"}) + "\n")
+          PY
+          python3 "$RUNNER_TEMP/scripts/ai_syntax_fix.py" "$RUNNER_TEMP/failures.jsonl" "$RUNNER_TEMP/ai.md"
+
+      - name: Fix the remaining errors with GitHub Models / Gemini
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MODELS_MODEL: ${{ vars.MODELS_MODEL }}
+          # Fallback when GitHub Models doesn't answer (same free key as the T2 status bot)
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          # Trusted copies (see "Copy the check and the fixers"): the fixer must not run a check it could have edited
+          s="$RUNNER_TEMP/scripts"
+          python3 "$s/check_python.py" --root . --json "$RUNNER_TEMP/remaining.json" > /dev/null || true
+          python3 "$s/ai_python_fix.py" --check "$s/check_python.py" \
+            --problems "$RUNNER_TEMP/remaining.json" --notes "$RUNNER_TEMP/ai_models.md"
+
+      - name: Verify the fixes
+        id: verify
+        run: |
+          set +e
+          python3 "$RUNNER_TEMP/scripts/check_python.py" --root . --warnings --json "$RUNNER_TEMP/after.json"
+          python3 - <<'PY'
+          import json, os, sys
+          tmp = os.environ["RUNNER_TEMP"]
+          def load(name):
+              try:
+                  return json.load(open(f"{tmp}/{name}"))
+              except (OSError, ValueError):
+                  return []
+          key = lambda p: (p["file"], p["message"])
+          before, after = load("before.json"), load("after.json")
+          old = {key(p) for p in before if p["severity"] == "error"}
+          new = [p for p in after if p["severity"] == "error" and key(p) not in old]
+          # Problems that are gone - not the net count, which new warnings would hide
+          left = {key(p) for p in after}
+          fixed = sum(1 for p in before if key(p) not in left)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"fixed={fixed}\nnew_errors={len(new)}\n")
+          for p in new:
+              print(f"::error file={p['file']},line={p['line']}::Auto-fix introduced: {p['message']}")
+          PY
+          if [ -n "$(git status --porcelain)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Refuse to push fixes that add errors
+        if: steps.verify.outputs.new_errors != '0'
+        run: |
+          echo "::error::The automatic fixes would introduce new errors - nothing was pushed."
+          git diff
+          exit 1
+
+      - name: Open or update the auto-fix PR
+        if: steps.verify.outputs.changed == 'true' && steps.verify.outputs.new_errors == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          FIXED: ${{ steps.verify.outputs.fixed }}
+          MODELS_MODEL: ${{ vars.MODELS_MODEL }}
+          REVIEWERS: ${{ vars.AUTO_FIX_REVIEWERS || 'gandolf243' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$FIX_BRANCH"
+          git commit -aq -m "Fix Python check findings automatically" \
+            -m "Mechanical fixes by ruff ($RUFF_RULES), syntax repairs by Claude and/or error fixes by GitHub Models, verified with .github/scripts/check_python.py. Generated by the python-check workflow from ${GITHUB_SHA::7}."
+          git push --force origin "$FIX_BRANCH"
+
+          short=${GITHUB_SHA::7}
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            echo "<!-- python-check-auto-fix -->"
+            echo "Automatic fixes for problems the Python check found on \`$BASE\` (at $short, [run]($run))."
+            echo
+            echo "**$FIXED problem(s) fixed.** The whole project was re-checked after fixing; no new errors."
+            echo
+            if [ -s "$RUNNER_TEMP/ruff_fixed.txt" ]; then
+              echo "<details><summary>Fixed by ruff ($RUFF_RULES): $(wc -l < "$RUNNER_TEMP/ruff_fixed.txt")</summary>"
+              echo
+              echo '```'
+              head -n 200 "$RUNNER_TEMP/ruff_fixed.txt"
+              echo '```'
+              echo "</details>"
+              echo
+            fi
+            if [ -s "$RUNNER_TEMP/ruff_left.txt" ]; then
+              echo "<details><summary>Left alone by ruff (not changed in this PR): $(wc -l < "$RUNNER_TEMP/ruff_left.txt")</summary>"
+              echo
+              echo "Mostly imports in \`__init__.py\` that are kept on purpose as re-exports."
+              echo
+              echo '```'
+              head -n 200 "$RUNNER_TEMP/ruff_left.txt"
+              echo '```'
+              echo "</details>"
+              echo
+            fi
+            [ -f "$RUNNER_TEMP/ai.md" ] && cat "$RUNNER_TEMP/ai.md" && echo
+            if [ -f "$RUNNER_TEMP/ai_models.md" ]; then
+              echo "> [!WARNING]"
+              echo "> Some fixes below were written by an AI model (GitHub Models or Gemini). They remove the reported errors and add none, but whether they do the *right* thing needs a human - review them like any other change."
+              echo
+              head -c 20000 "$RUNNER_TEMP/ai_models.md" | sed 's/@/@\xe2\x80\x8b/g; s/</\&lt;/g'
+              echo
+            fi
+            echo "Please review before merging - the fixes are automatic. This PR is updated on every push to \`$BASE\` and closed automatically once nothing is left to fix."
+            echo
+            echo "<details><summary>Deutsch</summary>"
+            echo
+            echo "Automatische Korrekturen für Probleme, die der Python-Check auf \`$BASE\` (bei $short) gefunden hat: $FIXED Problem(e) behoben, danach das gesamte Projekt erneut geprüft - keine neuen Fehler. Bitte vor dem Mergen prüfen. Der PR wird bei jedem Push auf \`$BASE\` aktualisiert und automatisch geschlossen, sobald nichts mehr zu beheben ist."
+            echo "</details>"
+          } > "$RUNNER_TEMP/body.md"
+
+          pr=$(gh pr list --head "$FIX_BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -F "body=@$RUNNER_TEMP/body.md" > /dev/null
+          else
+            # Creating PRs with GITHUB_TOKEN needs "Allow GitHub Actions to create and
+            # approve pull requests" enabled for the organization AND the repository.
+            # If it isn't, the fixes are already pushed - warn with a link instead of failing.
+            if url=$(gh pr create --head "$FIX_BRANCH" --base "$BASE" \
+                       --title "Python check: automatic fixes" --body-file "$RUNNER_TEMP/body.md" 2>"$RUNNER_TEMP/pr_err.txt"); then
+              pr=${url##*/}
+            else
+              cat "$RUNNER_TEMP/pr_err.txt"
+              compare="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE...$FIX_BRANCH?expand=1"
+              echo "::warning::Couldn't create the auto-fix PR (is 'Allow GitHub Actions to create and approve pull requests' enabled in the org and repo settings?). The fixes were pushed to $FIX_BRANCH - open the PR manually: $compare"
+              {
+                echo "### Auto-fix PR could not be created"
+                echo "The fixes were pushed to \`$FIX_BRANCH\`. [Open the PR manually]($compare)."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          # Ask for review. A reviewer needs access to the repo (collaborator with
+          # read access or more) - if one can't be requested, warn and go on.
+          for r in $REVIEWERS; do
+            r=${r#@}
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$pr/requested_reviewers" -f "reviewers[]=$r" > /dev/null; then
+              echo "Requested a review from @$r"
+            else
+              echo "::warning::Couldn't request a review from @$r on #$pr - they need to be a collaborator on this repository"
+            fi
+          done
+
+      - name: Tell /ai-fix when there was nothing to fix
+        if: github.event_name == 'issue_comment' && steps.verify.outputs.changed == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh issue comment "$ISSUE" --body "🤖 \`/ai-fix\` ran at ${GITHUB_SHA::7} ([run]($run)) but found nothing it can fix safely, so no PR was opened. / \`/ai-fix\` lief bei ${GITHUB_SHA::7}, fand aber nichts, was sich sicher automatisch beheben lässt - kein PR erstellt."
+
+      - name: Close the auto-fix PR when nothing is left to fix
+        if: steps.verify.outputs.changed == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          pr=$(gh pr list --head "$FIX_BRANCH" --base "$BASE" --state open --json number,author \
+                 --jq '[.[] | select(.author.login == "app/github-actions" or .author.login == "github-actions")][0].number // empty')
+          [ -z "$pr" ] && exit 0
+          gh pr close "$pr" --delete-branch \
+            --comment "✅ Nothing left to fix on \`$BASE\` as of ${GITHUB_SHA::7}. Closing. / Auf \`$BASE\` ist bei ${GITHUB_SHA::7} nichts mehr zu beheben. Wird geschlossen."

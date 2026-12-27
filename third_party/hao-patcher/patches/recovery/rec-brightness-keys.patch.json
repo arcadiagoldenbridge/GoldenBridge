@@ -1,0 +1,61 @@
+{
+  "schema": 3,
+  "id": "rec-brightness-keys",
+  "version": 1,
+  "summary": "Makes the display-brightness, keyboard-backlight and volume/mute keys work in the Recovery, with an on-screen level",
+  "status": "tested",
+  "pack": "recovery-mbp92",
+  "stage": "recovery",
+  "part": "recovery",
+  "order_group": "recovery",
+  "order_rank": 60,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "verified input row rec_brightkeys present"
+    }
+  ],
+  "effects": [
+    "delta:recovery"
+  ],
+  "states": [
+    "recovery"
+  ],
+  "provides": [
+    "patch:rec-brightness-keys"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "inputs": [
+    "rec_brightkeys"
+  ],
+  "install": [
+    {
+      "to": "usr/local/ssdtools/brightkeys",
+      "from": "artifact:rec_brightkeys",
+      "origin": {
+        "kind": "hao",
+        "row": "rec_brightkeys",
+        "note": "built from src/recovery/brightkeys/brightkeys.m by release/build/build (x86_64, ad hoc signed with src/recovery/brightkeys/brightkeys.entitlements); acts on the brightness, keyboard-light and volume keys and draws the bezel; the release asset row rec_brightkeys pins it"
+      },
+      "mode": "0755",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "System/Library/LaunchAgents/local.brightkeys.plist",
+      "from": "file:patches/recovery/files/rec-brightness-keys/local.brightkeys.plist",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/recovery/files/rec-brightness-keys/local.brightkeys.plist",
+        "note": "src/local.brightkeys.plist: starts brightkeys in the Recovery GUI session"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    }
+  ]
+}

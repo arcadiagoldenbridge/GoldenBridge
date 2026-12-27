@@ -1,0 +1,88 @@
+{
+  "schema": 3,
+  "id": "rec-dev-ssh",
+  "version": 1,
+  "summary": "**Dev only.** Pack `dev` (opt-in, layer dev), status `dev`, set `release/sets/dev-recovery.txt` only. It is never in",
+  "status": "dev",
+  "pack": "dev",
+  "stage": "recovery",
+  "part": "recovery",
+  "order_group": "recovery",
+  "order_rank": 150,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "verified input row test_host_key present"
+    },
+    {
+      "kind": "inventory",
+      "detail": "verified input row test_authorized_key present"
+    }
+  ],
+  "effects": [
+    "delta:recovery"
+  ],
+  "states": [
+    "recovery"
+  ],
+  "provides": [
+    "patch:rec-dev-ssh"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "inputs": [
+    "test_host_key",
+    "test_authorized_key"
+  ],
+  "install": [
+    {
+      "to": "usr/local/hao-dev-ssh/ssh_host_ed25519_key",
+      "from": "artifact:test_host_key",
+      "origin": {
+        "kind": "hao",
+        "row": "test_host_key",
+        "note": "the dev stick's SSH host key (row test_host_key, made on the build Mac; the Recovery has no ssh-keygen); dev sticks only"
+      },
+      "mode": "0600",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "usr/local/hao-dev-ssh/authorized_keys",
+      "from": "artifact:test_authorized_key",
+      "origin": {
+        "kind": "hao",
+        "row": "test_authorized_key",
+        "note": "the developer's public key (row test_authorized_key): root logs in by it"
+      },
+      "mode": "0600",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "usr/local/hao-dev-ssh/sshd_config",
+      "from": "file:patches/recovery/files/rec-dev-ssh/sshd_config",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/recovery/files/rec-dev-ssh/sshd_config",
+        "note": "src/sshd_config: root by key only, no passwords, UsePAM no, StrictModes no"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "System/Library/LaunchDaemons/local.hao.dev-ssh.plist",
+      "from": "file:patches/recovery/files/rec-dev-ssh/local.hao.dev-ssh.plist",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/recovery/files/rec-dev-ssh/local.hao.dev-ssh.plist",
+        "note": "src/local.hao.dev-ssh.plist: launchd runs sshd -D at boot on port 22"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    }
+  ]
+}

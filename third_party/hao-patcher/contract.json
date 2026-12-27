@@ -1,0 +1,32 @@
+{
+ "contract_version": 1,
+ "role": "patcher",
+ "checks": [
+  {
+   "kind": "hygiene",
+   "allow": {
+    "ci/vm/qemu-vm": [
+     "private evidence folder"
+    ],
+    "release/seeds/tests/test_seeds.py": [
+     "home folder"
+    ],
+    "release/seeds/tests/test_template.py": [
+     "home folder"
+    ],
+    "patches/golden-gate-font-registry/README.md": [
+     "home folder"
+    ],
+    "release/seeds/first-boot-seeds/rootls": [
+     "home folder"
+    ],
+    "release/seeds/first-boot-seeds/tests/test_rootls.py": [
+     "home folder"
+    ],
+    "runtime/tests/aot/policy.c": [
+     "home folder"
+    ]
+   }
+  }
+ ]
+}

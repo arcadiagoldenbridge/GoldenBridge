@@ -1,0 +1,79 @@
+{
+  "schema": 3,
+  "id": "hao-command",
+  "version": 2,
+  "summary": "Install the single universal Go `hao` binary at /usr/local/bin/hao (replaces bundled x86_64 CPython and tools/hao).",
+  "status": "tested",
+  "pack": "base",
+  "stage": "post",
+  "order_group": "image",
+  "order_rank": 530,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "verified input row hao_app present"
+    }
+  ],
+  "effects": [
+    "delta:data"
+  ],
+  "states": [
+    "post-snapshot"
+  ],
+  "provides": [
+    "patch:hao-command"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "inputs": [
+    "hao_app"
+  ],
+  "mkdir": [
+    {
+      "path": "usr/local/bin",
+      "mode": "0755",
+      "owner": "root:wheel",
+      "reason": "Target bin directory for the Go hao binary"
+    },
+    {
+      "path": "private/var/db/hao/deltas",
+      "mode": "0755",
+      "owner": "root:wheel",
+      "reason": "7-part delta.json ledgers read by hao status and hao verify"
+    },
+    {
+      "path": "private/var/log/hao",
+      "mode": "0755",
+      "owner": "root:wheel",
+      "reason": "Log directory for hao.aot and hao commands"
+    }
+  ],
+  "install": [
+    {
+      "to": "usr/local/bin/hao",
+      "from": "artifact:hao_app",
+      "origin": {
+        "kind": "hao",
+        "row": "hao_app",
+        "source": "cmd/hao-app",
+        "note": "Universal/x86_64 Go hao single binary (status, aot, run, verify, update, upgrade, doctor, make); zero Python runtime needed on target Mac"
+      },
+      "mode": "0755",
+      "owner": "root:wheel"
+    }
+  ],
+  "proven_on": [
+    {
+      "model": "MacBookPro9,2",
+      "os": "26B131",
+      "donor": "25G342",
+      "digest": "f5164b954587baf3e8fb2588849a984f527a585f1f7d4d17a72a37092ecb4ae0",
+      "evidence": "laptop boot 2026-11-22, dev-beta image c3c0a5b (26B131, built from 7459d3e6 with r15)"
+    }
+  ]
+}

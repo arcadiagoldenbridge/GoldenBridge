@@ -1,0 +1,75 @@
+{
+  "schema": 3,
+  "id": "rec-language-list",
+  "version": 1,
+  "summary": "Shows the Recovery's language list as soon as it is ready instead of after a 60-second timeout. With no NVRAM",
+  "status": "tested",
+  "pack": "recovery",
+  "stage": "recovery",
+  "part": "recovery",
+  "order_group": "recovery",
+  "order_rank": 70,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "verified input row rec_lcwrap present"
+    },
+    {
+      "kind": "inventory",
+      "detail": "verified input row rec_lcfast present"
+    }
+  ],
+  "effects": [
+    "delta:recovery"
+  ],
+  "states": [
+    "recovery"
+  ],
+  "provides": [
+    "patch:rec-language-list"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "inputs": [
+    "rec_lcwrap",
+    "rec_lcfast"
+  ],
+  "install": [
+    {
+      "to": "System/Library/CoreServices/Language Chooser.app/Contents/MacOS/Language Chooser",
+      "from": "artifact:rec_lcwrap",
+      "origin": {
+        "kind": "hao",
+        "row": "rec_lcwrap",
+        "note": "lcwrap, built from src/recovery/language-list/lcwrap.c by release/build/build (x86_64, ad hoc signed); takes the path of the binary it starts; the release asset row rec_lcwrap pins it"
+      },
+      "mode": "0755",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "System/Library/CoreServices/Language Chooser.app/Contents/MacOS/Language Chooser.real",
+      "from": "tahoe:System/Library/CoreServices/Language Chooser.app/Contents/MacOS/Language Chooser.real",
+      "origin": {
+        "kind": "tahoe",
+        "name": "Language Chooser",
+        "note": "the Recovery's own binary, moved here unchanged (rec-files.py move)"
+      }
+    },
+    {
+      "to": "System/Library/CoreServices/Language Chooser.app/Contents/MacOS/lcfast.dylib",
+      "from": "artifact:rec_lcfast",
+      "origin": {
+        "kind": "hao",
+        "row": "rec_lcfast",
+        "note": "built from src/recovery/language-list/lcfast.m by release/build/build (x86_64, ad hoc signed); ends the fake progress so the list shows at once; the release asset row rec_lcfast pins it"
+      },
+      "mode": "0755",
+      "owner": "root:wheel"
+    }
+  ]
+}

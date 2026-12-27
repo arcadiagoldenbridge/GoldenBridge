@@ -1,0 +1,28 @@
+- Une méthode sûre pour implémenter les patches consiste à vérifier avec `_validate_patch` que les octets « Find » et « Replace » ont exactement la même longueur, par exemple :
+- Cela vaut tout particulièrement si vous utilisez une IA pour générer des patches, ce qui est vivement déconseillé : l’IA ne doit servir qu’à aider au reverse engineering, puis à en déduire un patch que vous générez ou rédigez vous-même.
+- Si vous utilisez tout de même une IA, vous devez là aussi vérifier que les octets de Find et Replace ont la même longueur : sinon l’injection des patches dans OpenCore échouera, écrasera la mémoire voisine et/ou provoquera des kernel panics.
+- Exemple d’intégration dans les patches Tahoe :
+-# 1. Désactiver sans risque les vérifications de capacité de la boucle de validation xART (chemin de base symbolique)
+-    if not any(p.get("Comment") == "Bypass XARTDisableLog limits (Tahoe Cache Fix)" for p in kernel_patches):
+-        new_patch = {
+-            "Arch": "x86_64",
+-            "Identifier": "com.apple.driver.AppleSEPManager",
+-            "Base": "__ZN14XARTDisableLog16register_disableEj",
+-            "Comment": "Bypass XARTDisableLog limits (Tahoe Cache Fix)",
+-            "Count": 1,
+-            "Enabled": True,
+-            "MinKernel": "24.0.0",
+-            "Find": binascii.unhexlify("554889E5488B"),        # 6 octets : prologue + début de MOV RCX [1]
+-            "Replace": binascii.unhexlify("B800000000C3"),     # 6 octets : mov eax, 0 ; ret
+-            "Mask": b"",
+-            "ReplaceMask": b"",
+-            "Limit": 0,
+-            "Skip": 0
+-        }
+-        if self._validate_patch(new_patch):
+-            logging.info("La vérification de l’égalité de longueur entre les octets de Find et Replace a réussi.")
+-            logging.info("- Injection du patch Bypass XARTDisableLog limits")
+-            kernel_patches.append(new_patch)
+-        else:
+-            logging.error("Problème lors de la comparaison de la longueur des octets entre Find et Replace")
+-            sys.exit(3)

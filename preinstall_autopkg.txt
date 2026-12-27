@@ -1,0 +1,164 @@
+#!/bin/zsh --no-rcs
+# ------------------------------------------------------
+# Script de préinstallation des ressources AutoPkg
+# ------------------------------------------------------
+# Supprimer les anciens fichiers et préparer les répertoires.
+# ------------------------------------------------------
+
+
+# MARK: Paramètres PackageKit
+# ---------------------------
+
+pathToScript=$0          # ex. /tmp/PKInstallSandbox.*/Scripts/*/preinstall
+pathToPackage=$1         # ex. ~/Downloads/Installer.pkg
+pathToTargetLocation=$2  # ex. '/', '/Applications', etc (dépend de l’argument '--install-location' de pkgbuild)
+pathToTargetVolume=$3    # ex. '/', '/Volumes/MyVolume', etc
+pathToStartupDisk=$4     # ex. '/'
+
+
+# MARK: Variables
+# ---------------------------
+
+filesToRemove=(
+    "Applications/GoldenBridge.app"
+    "Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app"
+    "Library/PrivilegedHelperTools/com.goldenbridge.privileged-helper"
+    "Library/LaunchAgents/com.goldenbridge.goldenbridge.update-check.plist"
+    "Library/LaunchAgents/com.goldenbridge.goldenbridge.auto-patch.plist"
+)
+# Chemins d’installations legacy (noms précédents et projet amont), conservés pour les détecter et les nettoyer
+legacyFilesToRemove=(
+    "Applications/GatePatcher.app"
+    "Applications/BridgePatcher.app"
+    "Library/Application Support/gabriel-vienne/GatePatcher/GatePatcher.app"
+    "Library/Application Support/gabriel-vienne/BridgePatcher/BridgePatcher.app"
+    "Library/PrivilegedHelperTools/io.github.goldenbridge.privileged-helper"
+    "Library/PrivilegedHelperTools/io.github.bridgepatcher.privileged-helper"
+    "Library/LaunchAgents/com.bridgepatcher.bridgepatcher.update-check.plist"
+    "Library/LaunchAgents/com.bridgepatcher.bridgepatcher.auto-patch.plist"
+    "Library/LaunchAgents/com.albert-mueller.opencore-legacy-patcher.update-check.plist"
+    "Library/Application Support/Dortania/Update.plist"
+    "Library/Application Support/Dortania/OpenCore-Patcher-T2.app"
+    "Library/PrivilegedHelperTools/com.albert-mueller.opencore-legacy-patcher.privileged-helper"
+    "Library/PrivilegedHelperTools/com.albert-mueller.opencore-patcher-t2.privileged-helper"
+    "Applications/OpenCore-Patcher-T2.app"
+    "Library/Application Support/gabriel-vienne/GatePatcher/OpenCore-Patcher-T2.app"
+)
+
+
+# MARK: Fonctions
+# ---------------------------
+
+function _removeFile() {
+    local file=$1
+
+    if [[ ! -e $file ]]; then
+        # Vérifier si le fichier est un lien symbolique
+        if [[ -L $file ]]; then
+            echo "Suppression du lien symbolique : $file"
+            /bin/rm -f $file
+        fi
+        return
+    fi
+
+    echo "Suppression du fichier : $file"
+
+    # Vérifier si le fichier est un répertoire
+    if [[ -d $file ]]; then
+        /bin/rm -rf $file
+    else
+        /bin/rm -f $file
+    fi
+}
+
+function _createParentDirectory() {
+    local file=$1
+
+    local parentDirectory="$(/usr/bin/dirname $file)"
+
+    # Vérifier si le répertoire parent existe
+    if [[ ! -d $parentDirectory ]]; then
+        echo "Création du répertoire parent : $parentDirectory"
+        /bin/mkdir -p $parentDirectory
+    fi
+}
+
+function _cleanLegacyHelper() {
+    local legacyHelper="$pathToTargetVolume/Library/PrivilegedHelperTools/com.albert-mueller.opencore-legacy-patcher.privileged-helper"
+    local dortaniaApp="$pathToTargetVolume/Library/Application Support/Dortania/OpenCore-Patcher.app"
+    local oldPht="$pathToTargetVolume/Library/PrivilegedHelperTools/io.github.bridgepatcher.privileged-helper"
+    local oldGoldenPht="$pathToTargetVolume/Library/PrivilegedHelperTools/io.github.goldenbridge.privileged-helper"
+
+    if [[ ! -e $legacyHelper ]]; then
+        return
+    fi
+
+    # Supprimer l’ancien outil auxiliaire de préversion (legacy)
+    if [[ -e $oldPht ]]; then
+        _removeFile "$oldPht"
+    fi
+    if [[ -e $oldGoldenPht ]]; then
+        _removeFile "$oldGoldenPht"
+    fi
+
+    if [[ -e $dortaniaApp ]]; then
+        echo "On laisse l’outil auxiliaire legacy en place : une installation legacy du patcher amont est détectée"
+        return
+    fi
+
+    echo "Suppression de l’outil auxiliaire legacy : $legacyHelper"
+    _removeFile "$legacyHelper"
+}
+
+function _cleanLegacyInstallLocation() {
+    for file in $legacyFilesToRemove; do
+        _removeFile "$pathToTargetVolume/$file"
+    done
+
+    # rmdir refuse les répertoires non vides : une installation legacy du patcher amont reste donc intacte
+    /bin/rmdir "$pathToTargetVolume/Library/Application Support/Dortania" 2>/dev/null
+    return 0
+}
+
+function _migrateLegacyInstallDirectory() {
+    # Ancien répertoire d’installation (legacy), avant le renommage en GoldenBridge
+    local legacyDirectory="$pathToTargetVolume/Library/Application Support/gabriel-vienne/GatePatcher"
+
+    if [[ -L $legacyDirectory || ! -d $legacyDirectory ]]; then
+        return 0
+    fi
+
+    local bundle moving=0
+    for bundle in "$legacyDirectory/GoldenBridge.app" "$legacyDirectory/GatePatcher.app" "$legacyDirectory/BridgePatcher.app" "$legacyDirectory/OpenCore-Patcher-T2.app"; do
+        if [[ -d $bundle && ! -L $bundle ]]; then
+            moving=1
+        fi
+        _removeFile "$bundle"
+    done
+
+    if (( moving )); then
+        echo "Déplacement de l’application vers /Library/Application Support/gabriel-vienne/GoldenBridge"
+        return 0
+    fi
+
+    # rmdir refuse les répertoires non vides : le reste du contenu n’est pas touché
+    /bin/rmdir "$legacyDirectory" 2>/dev/null && echo "Suppression de l’ancien répertoire d’installation : $legacyDirectory"
+    return 0
+}
+
+function _main() {
+    _cleanLegacyHelper
+    _cleanLegacyInstallLocation
+    _migrateLegacyInstallDirectory
+    for file in $filesToRemove; do
+        _removeFile $pathToTargetVolume/$file
+        _createParentDirectory $pathToTargetVolume/$file
+    done
+}
+
+
+# MARK: Main
+# ---------------------------
+
+echo "Démarrage du script de préinstallation..."
+_main

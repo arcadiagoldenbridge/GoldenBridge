@@ -1,0 +1,379 @@
+name: License Guard
+
+# Every run audits the WHOLE fork against Dortania's upstream (not just the latest diff),
+# so pre-existing violations are found too.
+on:
+  # pull_request_target so it can comment on PRs from forks too.
+  # SAFE: only base-branch code is checked out and executed; the PR is only diffed.
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [master, main]
+  schedule:
+    - cron: "0 6 * * 1"   # weekly, Monday 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+# Runs from other branches (manual dispatches) share ONE group instead of one per
+# branch, so starting this on many branches at once can't fan out into parallel runs.
+concurrency:
+  group: license-guard-${{ github.event.pull_request.number || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref_type == 'tag') && github.ref) || 'other-branches' }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_HOLDER: Dortania
+  UPSTREAM_REPO: dortania/OpenCore-Legacy-Patcher
+
+jobs:
+  license-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (trusted base code)
+        uses: actions/checkout@v4
+        with:
+          # Base branch tip, not pull_request.base.sha: that SHA is frozen at the
+          # PR's last update, so allow-list entries added to main later were
+          # ignored. Still trusted code - only the base branch is checked out.
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.ref || github.sha }}
+          fetch-depth: 0
+          # PR files are fetched into this checkout; the public repo needs no token for that
+          persist-credentials: false
+
+      - name: Determine audit range (upstream vs. fork)
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AFTER: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BRANCH=$(gh api "repos/$UPSTREAM_REPO" --jq .default_branch)
+          git fetch --no-tags "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/$BRANCH:refs/remotes/upstream/$BRANCH"
+          UP="upstream/$BRANCH"
+          echo "up=$UP" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = "pull_request_target" ]; then
+            git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
+            HEAD_REF="origin/pr-head"
+          else
+            HEAD_REF="$AFTER"
+          fi
+          # Compare against the fork point so Dortania's newer, un-merged changes aren't
+          # mistaken for your deletions. Fall back to a plain tree diff if histories are unrelated.
+          if git merge-base "$UP" "$HEAD_REF" >/dev/null 2>&1; then
+            echo "range=${UP}...${HEAD_REF}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No common history with $UPSTREAM_REPO, using a plain tree diff"
+            echo "range=${UP}..${HEAD_REF}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python (for the artwork and image text checks)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # OpenCV finds known artwork that is only part of a larger image (EMBEDDED_ART in license_guard.py)
+      # and Dortania's drive icons, e.g. "EFI Boot" in boot picker screenshots (DRIVE_ICONS)
+      # lzfse unpacks the images inside compiled asset catalogs (Assets.car), so Dortania's icon is
+      # found there under any name (car_images() in license_guard.py)
+      - name: Install Pillow, OpenCV and lzfse
+        run: python -m pip install --disable-pip-version-check "pillow==11.3.0" "opencv-python-headless==4.11.0.86" "lzfse==0.4.2.post1"
+
+      # tesseract reads the text in screenshots/banners, so Dortania's app name
+      # ("OpenCore Legacy Patcher"), folders/volumes named after it ("Opencore-Legacy-Pat...",
+      # "Apple-Binaries-OCLP") and Dortania's author ("Mykola Grymalyuk", e.g. his macOS
+      # user name in Finder/Terminal screenshots) shown inside an image are found too.
+      - name: Install tesseract (OCR for the image text check)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          tesseract --version | head -1
+
+      # OCR results are cached per image blob, so only new or changed images are read again.
+      - name: Restore OCR cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/license-guard-art-cache.json
+          key: license-guard-art-${{ hashFiles('.github/scripts/license_guard.py') }}-${{ github.run_id }}
+          restore-keys: |
+            license-guard-art-${{ hashFiles('.github/scripts/license_guard.py') }}-
+
+      - name: Scan fork against upstream
+        id: scan
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+          VIOLATIONS_LIST: head-violations.txt
+          # The commits that added each violation (git blame), so their authors can be @mentioned.
+          BLAME_LIST: head-blame.json
+          # Shared between both scans, so unchanged images are only read once.
+          ART_CACHE: ${{ runner.temp }}/license-guard-art-cache.json
+        run: python3 .github/scripts/license_guard.py "$RANGE"
+
+      # PRs: also scan the base branch itself, so violations that are already in main
+      # (and show up in every PR) are never blamed on the PR.
+      - name: Scan base branch (PRs only)
+        id: base_scan
+        if: github.event_name == 'pull_request_target' && steps.scan.outcome == 'success'
+        env:
+          UP: ${{ steps.range.outputs.up }}
+          REPORT_PATH: base-report.md
+          VIOLATIONS_LIST: base-violations.txt
+          # Shared between both scans, so unchanged images are only read once.
+          ART_CACHE: ${{ runner.temp }}/license-guard-art-cache.json
+        run: |
+          set -euo pipefail
+          if git merge-base "$UP" HEAD >/dev/null 2>&1; then R="${UP}...HEAD"; else R="${UP}..HEAD"; fi
+          # Separate report file and no job summary: this run is only used for comparison.
+          GITHUB_STEP_SUMMARY= python3 .github/scripts/license_guard.py "$R" > /dev/null
+
+      - name: Find violations this PR adds
+        id: new
+        if: steps.base_scan.outcome == 'success'
+        run: |
+          export LC_ALL=C
+          sort -u base-violations.txt > b.txt
+          sort -u head-violations.txt > h.txt
+          comm -13 b.txt h.txt > new-violations.txt
+          echo "count=$(wc -l < new-violations.txt | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          echo "Violations added by this PR:"; cat new-violations.txt
+
+      - name: Comment on PR / update issue
+        if: steps.scan.outcome == 'success'
+        uses: actions/github-script@v7
+        env:
+          VIOLATIONS: ${{ steps.scan.outputs.violations }}
+          WARNINGS: ${{ steps.scan.outputs.warnings }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- license-guard -->';
+            const forkMarker = '<!-- license-guard-fork -->';
+            const blameMarker = '<!-- license-guard-blame -->';
+            const { owner, repo } = context.repo;
+            const violations = Number(process.env.VIOLATIONS || 0);
+            const warnings = Number(process.env.WARNINGS || 0);
+            let body = fs.readFileSync('license-report.md', 'utf8');
+            if (body.length > 60000) body = body.slice(0, 60000) + '\n\n…truncated, see the workflow log.';
+            body += `\n\n<sub>Full audit against ${process.env.UPSTREAM_REPO} · [Workflow run](${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId})</sub>`;
+
+            // Who to ping for a fork: its owner, plus any extra people (e.g. the PR author).
+            // An organisation can't be @-mentioned, so for org-owned forks the person who
+            // triggered the run is pinged instead. Bots are never pinged.
+            const mentionsFor = (forkRepo, ...people) => {
+              const names = new Set(people);
+              const o = forkRepo?.owner;
+              if (o?.login) names.add(o.type === 'Organization' ? context.actor : o.login);
+              return [...names].filter(n => n && !n.endsWith('[bot]')).map(n => `@${n}`).join(' ');
+            };
+            // Fork note right under the report heading.
+            const withForkNote = (text, forkRepo, who, parent) => {
+              const org = forkRepo.owner?.type === 'Organization' ? ` (organisation **${forkRepo.owner.login}**)` : '';
+              const from = parent ? `, forked from \`${parent}\`` : '';
+              const note = `${forkMarker}\n> 🍴 **Fork:** [\`${forkRepo.full_name}\`](${forkRepo.html_url})${org}${from}` +
+                (who ? `\n> ${who} – please fix the license violation(s) below.` : '');
+              return text.replace('## 🛡️ License Guard\n', `## 🛡️ License Guard\n\n${note}\n`);
+            };
+
+            // Who made the change: the GitHub accounts behind the commits that added each
+            // violation (git blame in license_guard.py). On PRs only violations the PR itself
+            // adds count, so nobody is pinged for violations that are already on the base branch.
+            // Commits whose author has no linked GitHub account (or is a bot) are listed without
+            // a mention; on PRs the PR author is pinged for them instead.
+            const tick = s => String(s).replace(/`/g, "'");
+            const blameNote = async (fallback) => {
+              let entries;
+              try { entries = JSON.parse(fs.readFileSync('head-blame.json', 'utf8')); }
+              catch (e) { if (e.code === 'ENOENT') return { note: '', people: [] }; throw e; }
+              if (context.eventName === 'pull_request_target') {
+                if (!fs.existsSync('new-violations.txt')) return { note: '', people: [] };
+                const added = new Set(fs.readFileSync('new-violations.txt', 'utf8').split('\n'));
+                entries = entries.filter(e => added.has(e.key));
+              }
+              const authors = new Map();   // sha -> { login, name }
+              const author = async sha => {
+                if (!authors.has(sha)) {
+                  try {
+                    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: sha });
+                    const login = data.author?.type === 'Bot' ? null : data.author?.login;
+                    authors.set(sha, { login: login && !login.endsWith('[bot]') ? login : null,
+                                       name: data.commit?.author?.name || '' });
+                  } catch (e) {
+                    core.warning(`Could not look up the author of commit ${sha}: ${e.message}`);
+                    authors.set(sha, { login: null, name: '' });
+                  }
+                }
+                return authors.get(sha);
+              };
+              const people = new Set(), lines = [];
+              for (const e of entries) {
+                const by = [];
+                for (const sha of e.commits) {
+                  const a = await author(sha);
+                  const who = a.login || fallback;
+                  if (who) people.add(`@${who}`);
+                  by.push(`${who ? `@${who} ` : ''}(${sha.slice(0, 7)}` +
+                    (a.login || !a.name ? ')' : `, commit author \`${tick(a.name)}\`)`));
+                }
+                if (by.length) lines.push(`> - **${e.title}** in \`${tick(e.path)}\`: ${by.join(', ')}`);
+              }
+              if (!lines.length) return { note: '', people: [] };
+              const head = people.size
+                ? `> 👤 ${[...people].join(' ')} – your commits added the violation(s) below, please fix them:`
+                : '> 👤 Commits that added the violation(s) below:';
+              return { note: `${blameMarker}\n${head}\n${lines.join('\n')}`, people: [...people] };
+            };
+            const withBlameNote = (text, note) =>
+              note ? text.replace('### ❌ Violations\n', `### ❌ Violations\n\n${note}\n\n`) : text;
+            // Editing a comment or issue doesn't notify anyone, so people who weren't mentioned in
+            // the notes (the "> " lines) of the previous version are pinged in a new comment.
+            const mentioned = (text, p) => (text || '').split('\n')
+              .some(l => l.startsWith('>') && new RegExp(`${p}(?![\\w-])`).test(l));
+            const notYetPinged = (oldBody, people) =>
+              [...new Set(people)].filter(p => p && !mentioned(oldBody, p));
+
+            // PR: one sticky comment, updated on every push (and flipped to ✅ once fixed)
+            if (context.eventName === 'pull_request_target') {
+              const pr = context.payload.pull_request;
+              const issue_number = pr.number;
+              const head = pr.head.repo;   // null if the fork was deleted
+              const fromFork = !!head && head.full_name !== `${owner}/${repo}`;
+              const who = fromFork ? mentionsFor(head, pr.user?.login) : '';
+              if (fromFork && violations > 0) body = withForkNote(body, head, who);
+              const author = pr.user?.login?.endsWith('[bot]') ? null : pr.user?.login;
+              const blame = await blameNote(author);
+              body = withBlameNote(body, blame.note);
+              const pinged = [...(fromFork && violations > 0 ? who.split(' ') : []), ...blame.people];
+              const comments = await github.paginate(github.rest.issues.listComments,
+                { owner, repo, issue_number, per_page: 100 });
+              const existing = comments.find(c => c.user?.type === 'Bot' && c.body?.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+                // Editing a comment doesn't notify anyone, so ping the fork and the people who
+                // made the change once, when they are first mentioned in the comment.
+                const fresh = notYetPinged(existing.body, pinged);
+                if (fresh.length) {
+                  await github.rest.issues.createComment({ owner, repo, issue_number, body:
+                    `${fresh.join(' ')} License Guard found ${violations} license violation(s) in this pull request` +
+                    (fromFork ? ` from \`${head.full_name}\`` : '') + ' – see the License Guard comment above.' });
+                }
+              } else if (violations + warnings > 0) {
+                await github.rest.issues.createComment({ owner, repo, issue_number, body });
+              }
+              return;
+            }
+
+            // Push / schedule / manual: keep ONE issue up to date, close it when clean.
+            // When this runs in a fork of the project, the fork's owner is pinged in the issue.
+            // Say which branch was audited: "upstream/main" in the report is Dortania's branch,
+            // and a manual run can audit any branch of this repository.
+            const branch = context.ref.replace(/^refs\/(heads|tags)\//, '');
+            const branchNote = `> 🌿 **Branch:** [\`${tick(branch)}\`](${context.serverUrl}/${owner}/${repo}/tree/` +
+              `${branch.split('/').map(encodeURIComponent).join('/')}) at ` +
+              `[\`${context.sha.slice(0, 7)}\`](${context.serverUrl}/${owner}/${repo}/commit/${context.sha})`;
+            body = body.replace('## 🛡️ License Guard\n', `## 🛡️ License Guard\n\n${branchNote}\n`);
+            const { data: self } = await github.rest.repos.get({ owner, repo });
+            let who = '';
+            if (self.fork && violations > 0) {
+              who = mentionsFor(self);
+              body = withForkNote(body, self, who, self.parent?.full_name);
+            }
+            const blame = violations > 0 ? await blameNote() : { note: '', people: [] };
+            body = withBlameNote(body, blame.note);
+            const label = 'license-guard';
+            try {
+              const open = await github.paginate(github.rest.issues.listForRepo,
+                { owner, repo, state: 'open', labels: label, per_page: 100 });
+              const issue = open.find(i => !i.pull_request);
+              if (violations === 0) {
+                if (issue) {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: issue.number,
+                    body: `✅ License Guard: no violations left in the latest full audit of \`${tick(branch)}\` ` +
+                      `(${context.sha.slice(0, 7)}), closing.` });
+                  await github.rest.issues.update({ owner, repo, issue_number: issue.number, state: 'closed' });
+                }
+                return;
+              }
+              const title = `License Guard: ${violations} possible license violation(s) on ${branch}`;
+              if (issue) {
+                if (issue.body !== body || issue.title !== title) {
+                  await github.rest.issues.update({ owner, repo, issue_number: issue.number, title, body });
+                  // Editing the issue doesn't notify anyone: ping the people who are new in it.
+                  const fresh = notYetPinged(issue.body, [...who.split(' '), ...blame.people]);
+                  if (fresh.length) {
+                    await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body:
+                      `${fresh.join(' ')} License Guard found license violation(s) added by your commits ` +
+                      `on \`${tick(branch)}\` – see the issue description.` });
+                  }
+                }
+              } else {
+                try {
+                  await github.rest.issues.createLabel({ owner, repo, name: label, color: 'b60205',
+                    description: 'Possible upstream license violation' });
+                } catch (e) { if (e.status !== 422) throw e; }
+                await github.rest.issues.create({ owner, repo, title, body, labels: [label] });
+              }
+            } catch (e) {
+              // Forks have Issues turned off by default (410 Gone): don't crash, point to the summary.
+              if (e.status !== 410) throw e;
+              core.warning(`Issues are disabled in ${self.full_name}, so no License Guard issue could be filed.` +
+                (who ? ` ${who}: see the job summary for the ${violations} violation(s).` : ''));
+            }
+
+      # Every PR that adds violations, drafts and branches in this repo included, but only
+      # for violations the PR itself adds: violations already in the base branch, and PRs
+      # that fix violations, never get a PR closed.
+      - name: Close PR that adds violations
+        if: steps.new.outcome == 'success' && steps.new.outputs.count != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const head = pr.head.repo;   // null if the fork was deleted
+            // Ping the PR author and the fork's owner (org owners can't be @-mentioned).
+            const names = new Set([pr.user?.login]);
+            if (head?.owner?.login && head.owner.type !== 'Organization') names.add(head.owner.login);
+            const who = [...names].filter(n => n && !n.endsWith('[bot]')).map(n => `@${n}`).join(' ');
+            const isFork = head?.full_name !== `${owner}/${repo}`;
+            const fork = isFork && head ? `from the fork [\`${head.full_name}\`](${head.html_url}) ` : '';
+            // What exactly is wrong and where: the finding's details from license_guard.py (lines with
+            // the offending text, removed notices, how to fix it), with links to the PR's version of the file.
+            // The PR head commit is reachable in this repo too (refs/pull/N/head), even for forks.
+            let details = new Map();
+            try {
+              details = new Map(JSON.parse(fs.readFileSync('head-blame.json', 'utf8')).map(e => [e.key, e]));
+            } catch (e) { core.warning(`No violation details for the closing comment: ${e.message}`); }
+            const tick = s => String(s).replace(/`/g, "'");
+            const fileUrl = p => `${context.serverUrl}/${owner}/${repo}/blob/${pr.head.sha}/` +
+              p.split('/').map(encodeURIComponent).join('/');
+            const list = fs.readFileSync('new-violations.txt', 'utf8').trim().split('\n').filter(Boolean)
+              .map(key => {
+                const e = details.get(key);
+                if (!e) return `- ${key}`;
+                const url = fileUrl(e.path);
+                const lines = [...new Set((e.details || []).map(d => d.match(/^\s*line (\d+)\b/)?.[1]).filter(Boolean))];
+                let item = `- **${e.title}** in [\`${tick(e.path)}\`](${url})`;
+                if (lines.length) item += ` – line ${lines.map(n => `[${n}](${url}#L${n})`).join(', ')}`;
+                if (e.details?.length) item += `\n\n  \`\`\`diff\n${e.details.map(d => `  ${d}`).join('\n')}\n  \`\`\``;
+                return item;
+              }).join('\n\n');
+            let body =
+              `🛡️ **License Guard closed this pull request automatically.**${who ? ' ' + who : ''}\n\n` +
+              `This pull request ${fork}adds license violations that aren't in \`${pr.base.ref}\`:\n\n${list}\n\n` +
+              `Fix every item above, then open a new pull request. Keep every upstream copyright notice, ` +
+              `don't use Dortania's name for this project and use your own artwork instead of Dortania's or Apple's. ` +
+              `The License Guard comment above has the full audit.`;
+            if (body.length > 60000) body = body.slice(0, 60000) + '\n\n…truncated, see the License Guard comment above.';
+            await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
+            await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' });
+
+      - name: Fail on violations
+        if: steps.scan.outputs.violations != '0'
+        run: |
+          echo "::error::License Guard found license violation(s) – see the PR comment / issue."
+          exit 1

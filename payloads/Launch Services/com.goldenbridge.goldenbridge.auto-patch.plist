@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.goldenbridge.goldenbridge</string>
+	</array>
+	<key>Label</key>
+	<string>com.goldenbridge.goldenbridge.auto-patch</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app/Contents/MacOS/GoldenBridge</string>
+		<string>--auto_patch</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,284 @@
+name: Upstream typosquat watch
+
+# Looks for websites and GitHub repositories imitating Dortania's OpenCore Legacy
+# Patcher and keeps one pinned warning issue in THIS repo up to date, so users
+# know what to avoid. Nobody else is contacted. Close the issue to pause.
+
+on:
+  schedule:
+    # Twice a day: GitHub delays scheduled runs by hours under load and sometimes
+    # drops them, so a single daily slot can leave the list stale for two days.
+    - cron: "29 7 * * *"    # 07:29 UTC
+    - cron: "29 19 * * *"   # 19:29 UTC
+  # Refresh right away when the scan settings or scripts change, instead of
+  # waiting for the next scheduled slot
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/upstream-typosquat-watch.yml
+      - .github/scripts/upstream_typosquat_watch.py
+      - .github/scripts/typosquat_sites.py
+      - .github/scripts/typosquat_watch.py
+      - .github/scripts/lookalike_malware.py
+      - .github/scripts/malicious_forks.py
+      - .github/scripts/lookalike_triage.py
+  # Triage (lookalike_triage.py), without a scan: a maintainer's /dismiss or /undismiss comment on one of
+  # the tracker issues, or a false-positive / allowlisted label on an issue disputing an entry,
+  # regenerates the tracker issues (this one's and BridgePatcher's) right away
+  issue_comment:
+    types: [created]
+  issues:
+    types: [labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report findings in the run summary, don't touch the issue"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  # Triage runs get a group of their own: a pending run is replaced by the next one in its group, and
+  # a dismissal must never cancel a queued scan (or the other way round)
+  group: ${{ (github.event_name == 'issue_comment' || github.event_name == 'issues') && 'lookalike-triage' || 'upstream-typosquat-watch' }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: ${{ github.event_name != 'issue_comment' && github.event_name != 'issues' }}
+    runs-on: windows-latest
+    # A failure here doesn't fail the run on its own: the Linux fallback job below takes over, and
+    # the run fails only if that fails too
+    continue-on-error: true
+    outputs:
+      done: ${{ steps.done.outputs.done }}
+    env: &env
+      PYTHONUTF8: "1"   # Windows defaults to cp1252 for files and pipes
+    timeout-minutes: 120
+    steps: &steps
+      # Windows runners check out text files with CRLF line endings; keep them as committed
+      # (malware_tree_scan.js reads its rules from malware-scan.yml line by line)
+      - name: Keep line endings as committed
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # ClamAV for the malware scan (lookalike_malware.py). Windows runners can't run the Linux
+      # clamav/clamav image that clamav_tree_scan.sh uses, so it's installed natively there (on the
+      # Linux fallback this does nothing). If it fails, the watch still runs and every repository
+      # keeps its last malware scan result.
+      - name: Install ClamAV
+        uses: ./.github/actions/setup-clamav
+        continue-on-error: true
+
+      # Results of the fork checks (malicious_forks.py), so later runs only check forks that changed.
+      # Losing it only means the forks are checked again, a few per run.
+      - name: Restore the fork check results
+        uses: actions/cache/restore@v4
+        with:
+          path: .fork-watch-cache
+          key: fork-watch-upstream-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: fork-watch-upstream-
+          enableCrossOsArchive: true
+
+      - name: Scan for lookalikes of Dortania's OpenCore Legacy Patcher
+        # The same settings render the issues in the triage job below
+        env: &scan_env
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: dortania/OpenCore-Legacy-Patcher
+          ISSUE_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+          # On Windows, a website that blocks the runner stops the scan (before anything is filed) and
+          # the Linux fallback job runs it instead; on Linux a block counts like any error status
+          SITE_BLOCK_FALLBACK: ${{ runner.os == 'Windows' && 'true' || 'false' }}
+          PROJECT_NAME: "OpenCore Legacy Patcher"
+          # Mentioned once, in a comment when the warning issue is first created
+          MENTIONS: "khronokernel dhinakg albert-steinhof gandolf243 IronApple0915"
+          # --- GitHub repositories ---
+          # Repo names whose lookalikes (and non-fork copies) are checked
+          # OpenCore-Legacy-Patcher-T2 (this project's former name) imitates Dortania's too
+          REPO_NAMES: "OpenCore-Legacy-Patcher OpenCore-Legacy-Patcher-T2"
+          # Owners / repos (owner/name) that are never listed
+          ALLOWLIST_OWNERS: "bridgepatcher albert-steinhof cook0001"
+          ALLOWLIST_REPOS: ""
+          # Former names of this project: repos that still use one in their name are listed
+          # too, whether they're GitHub forks (of upstream or of this project) or not
+          FORMER_NAMES: "OpenCore-Legacy-Patcher-T2 OCLP-T2"
+          # Former official addresses: listed as typosquats whenever something is published there
+          # albert-mueller.github.io: the account was renamed and its name is free to register; search
+          # engines still list the address as "OpenCore Legacy Patcher"
+          FORMER_HOSTS: "oclp-t2.github.io albert-mueller.github.io"
+          # Spam repositories named after the abbreviation (oclp, oclpu, oclpy, ...) and filled with
+          # gambling ads: listed when at least SPAM_MIN_FILES top-level file names contain one of
+          # SPAM_TERMS (| separated). Only specific Chinese gambling terms, so an honest repo that
+          # merely mentions a lottery (e.g. an Oregon Lottery presentation) never matches.
+          SPAM_NAMES: "oclp"
+          SPAM_TERMS: "彩票|购彩|博彩|时时彩|六合彩|快3|快三|竞彩|体彩|百家乐|棋牌|牛牛|飞艇|大小单双|倍投|下注|赌场|娱乐城"
+          SPAM_MIN_FILES: "10"
+          # --- Other sites to avoid (checked by hand) ---
+          # Sites that don't imitate the name but mislead visitors about the project or serve
+          # malicious ads. One per line: host | what was found | where it's documented
+          OTHER_SITES: |
+            en.soydemac.com | Machine-written article that falsely claims Dortania's OpenCore Legacy Patcher now supports T2 Macs, made to rank in searches for the project (SEO poisoning). Its ads used to lead to a fake payment page, fake Steam login (phishing), notification spam and a browser hijacker; no longer seen | bridgepatcher/BridgePatcher#599
+          # --- Misleading articles and risky-ad sites (found automatically) ---
+          # News and blog posts, often machine-translated editions like en.soydemac.com, that present
+          # an unofficial fork's T2 support as news about OpenCore Legacy Patcher, or that write about
+          # it on pages loading malvertising-prone ad networks, or that claim it supports things it
+          # doesn't (macOS 27, Apple silicon Macs; see FALSE_CLAIMS in typosquat_sites.py). Listed under
+          # "Other sites to avoid", one entry per site with all its language editions. Searched in
+          # Bing News and Google News (no key needed) and, with the Brave key, the web.
+          # The general queries find articles on sites with risky ads (pop-under / push ad networks
+          # that malicious ads come through), listed whatever they claim, like en.soydemac.com's.
+          NEWS_QUERIES: >-
+            "OpenCore Legacy Patcher" T2|
+            OCLP T2 Mac|
+            "OpenCore Legacy Patcher" Tahoe T2|
+            "OpenCore Legacy Patcher" Sequoia T2|
+            "OpenCore Legacy Patcher"|
+            "OpenCore Legacy Patcher" download|
+            OCLP unsupported Mac macOS|
+            "OpenCore Legacy Patcher" "macOS 27"|
+            "OpenCore Legacy Patcher" Golden Gate|
+            "OpenCore Legacy Patcher" "Apple Silicon"|
+            "OpenCore Legacy Patcher" M1
+          NEWS_MARKETS: "en-US es-ES es-MX de-DE fr-FR it-IT pt-BR bg-BG ru-RU ja-JP zh-CN zh-TW cn-CN zh-HK zh-SG zh-MO zh-Hans zh-Hant lu-LU en-AU en-GB ro-RO hu-HU de-AT sl-SI sk-SK cs-CZ de-CH fr-CH it-CH rm-CH it-IT pt-PT fi-FI su-SU sv-SE sv-FI nb-NO nl-NL at-AT au-AU ac-AC"
+          # Always searched through their own (WordPress) search, even when no news feed lists them
+          NEWS_SITES: "soydemac.com en.soydemac.com"
+          # --- Websites of listed repositories ---
+          # The homepage link and GitHub Pages site of every listed repository is checked, and listed
+          # while it serves a page, including one hidden behind a fake 404 (the owner's own "not
+          # found" page). Known ones are checked even if their repository disappears (full address).
+          KNOWN_SITES: "https://tea-ching.github.io/OpenCore-Legacy-Patcher-T2/"
+          # --- Websites ---
+          # Names whose typo variants are checked as domains under each TLD
+          KEYWORDS: "opencore-legacy-patcher opencorelegacypatcher oclp opencore-patcher opencore-legacy-patcher-t2 oclp-t2"
+          TLDS: "com net org io app dev info site xyz top online shop pro co cc de bg us en ro hu at se no ch es pt it nl sk si cz fr ru fi ax mx cn au at 中国 中國"
+          # Substrings searched for in certificate-transparency logs (crt.sh)
+          # (legacyopencore / opencorepatcher: the same words in another order, e.g. legacyopencorepatcher.com)
+          CT_KEYWORDS: "opencore-legacy-patcher opencorelegacypatcher legacy-patcher legacypatcher legacyopencore legacy-opencore opencore-legacy opencore-legacy-patcher opencorepatcher"
+          # Words lookalike download sites put around the name (getoclp.com, opencorelegacypatcher-download.net)
+          AFFIXES: "download get official app mac free install"
+          # Hosting platforms where anyone can claim <name>.<platform>; checked directly because
+          # wildcard certificates keep these addresses out of certificate-transparency logs
+          PLATFORMS: "github.io gitlab.io netlify.app vercel.app pages.dev web.app firebaseapp.com onrender.com surge.sh glitch.me itch.io"
+          # Newly registered domains: days to look back, names to match, and how long
+          # an empty one keeps being re-checked before it's dropped
+          NRD_DAYS: "7"
+          NRD_KEYWORDS: "opencorelegacypatcher legacypatcher legacyopencorepatcher opencorepatcher patcheropencorelegacy oclp-patcher oclp"
+          WATCH_DAYS: "60"
+          # A site is only listed if its page mentions one of these (case-insensitive, | separated)
+          CONTENT_MARKERS: "opencore legacy patcher|opencore-legacy-patcher|opencorelegacypatcher"
+          # Hosts (and their subdomains) that are never listed
+          # patchcraft.dev, cook0001.github.io: sites of cook0001, a BridgePatcher contributor
+          ALLOWLIST: "github.com githubusercontent.com dortania.github.io bridgepatcher.github.io patchcraft.dev cook0001.github.io"
+          # --- Web search (optional) ---
+          # With a free Brave Search API key (https://api-dashboard.search.brave.com) stored as repo
+          # secret BRAVE_SEARCH_API_KEY (or BRAVE_API_KEY), search results are checked too. Only pages
+          # on hosting platforms (someone.itch.io/...) or with the project's name in their address are
+          # considered, and only if they offer downloads; news sites and blogs never are.
+          BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY || secrets.BRAVE_API_KEY }}
+          SEARCH_QUERIES: "\"OpenCore Legacy Patcher\" download|\"OpenCore Legacy Patcher\" download pkg Tahoe|\"OpenCore-Patcher.pkg\" download|OCLP download unsupported Mac"
+          SEARCH_RESULTS: "20"
+          FARM_ALLOWLIST: "reddit.com youtube.com youtu.be x.com twitter.com insanelymac.com tonymacx86.com macrumors.com stackexchange.com stackoverflow.com apple.com wikipedia.org discord.com discord.gg gitlab.com sourceforge.net"
+          # --- Malware scan (lookalike_malware.py) ---
+          # The default branch and the assets of the latest MALWARE_RELEASES release(s) of each listed
+          # repository go through ClamAV and this project's own malware checks (installers unpacked
+          # first). Malware there marks it as malicious. At most
+          # MALWARE_SCANS_PER_RUN repositories are scanned per run (MALWARE_ASSET_BUDGET_GB downloaded);
+          # a scan is reused until the repository or its release changes, or for MALWARE_RESCAN_DAYS days
+          # (ClamAV learns new signatures every day).
+          MALWARE_SCANS_PER_RUN: "5"
+          MALWARE_RELEASES: "1"
+          MALWARE_ASSET_BUDGET_GB: "8"
+          MALWARE_RESCAN_DAYS: "7"
+          # Malicious forks (malicious_forks.py): every fork of Dortania's repository (forks of forks
+          # too; BridgePatcher's own forks are the Typosquat watch's) with releases or pushes of its
+          # own is checked for malware, releases that hide what they are, and a README that misleads
+          # (download links or false claims the original's README doesn't have). Malicious ones are
+          # listed in the warning issue, and so are forks whose website serves a fake 404. Results are
+          # cached, so only forks that changed are checked again: at most FORK_CHECKS_PER_RUN per run
+          # (newest pushes first) and FORK_MALWARE_SCANS_PER_RUN malware scans on top of the above.
+          FORK_CHECKS_PER_RUN: "100"
+          FORK_MALWARE_SCANS_PER_RUN: "3"
+          # Entries not seen for this many days are removed from the list
+          FORGET_DAYS: "365"
+          # Entries taken down (🔴) this many days in a row move to the handled section
+          TAKEDOWN_DAYS: "1"
+          OFFICIAL_SOURCES: |
+            - **OpenCore Legacy Patcher** by Dortania: https://github.com/dortania/OpenCore-Legacy-Patcher and https://dortania.github.io/OpenCore-Legacy-Patcher/
+            - **BridgePatcher** (formerly OpenCore Legacy Patcher T2, not affiliated with Dortania): https://github.com/bridgepatcher/BridgePatcher and https://bridgepatcher.github.io/ . Anything else still called "OpenCore Legacy Patcher T2" or "OCLP-T2" is not official.
+        run: python .github/scripts/upstream_typosquat_watch.py
+
+      - name: Save the fork check results
+        if: ${{ always() && hashFiles('.fork-watch-cache/*.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .fork-watch-cache
+          key: fork-watch-upstream-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          enableCrossOsArchive: true
+
+      - name: Mark the scan as done
+        id: done
+        shell: bash
+        run: echo "done=true" >> "$GITHUB_OUTPUT"
+
+  # Runs the same steps on Linux when the Windows job didn't finish: no Windows runner, a step
+  # failed there, or a website blocked it (SITE_BLOCK_FALLBACK). Running again is safe: like every
+  # scheduled run, it re-scans and the tracker skips what's already filed.
+  scan-linux-fallback:
+    needs: scan
+    if: ${{ !cancelled() && needs.scan.result != 'skipped' && needs.scan.outputs.done != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: *env
+    steps: *steps
+
+  # Applies maintainers' dismissals and regenerates the tracker issues without scanning (see
+  # lookalike_triage.py). Only maintainers' comments and labels trigger it; issue text is only matched
+  # against listed names, never run or put into a command.
+  triage:
+    if: >-
+      ${{ (github.event_name == 'issue_comment' && !github.event.issue.pull_request
+           && (contains(github.event.comment.body, '/dismiss') || contains(github.event.comment.body, '/undismiss'))
+           && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
+       || (github.event_name == 'issues'
+           && contains(fromJSON('["false-positive", "allowlisted"]'), github.event.label.name)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      TRIAGE_ONLY: "true"
+      # What labels dismissed, for the reply (a file in the checkout, never committed)
+      TRIAGE_REPORT: triage-report.jsonl
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Regenerate the upstream tracker issues
+        env: *scan_env
+        run: python .github/scripts/upstream_typosquat_watch.py
+
+      - name: Regenerate the BridgePatcher tracker issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_REPO: ${{ github.repository }}
+        run: python .github/scripts/lookalike_triage.py bridgepatcher
+
+      - name: Answer the dispute issue
+        if: ${{ github.event_name == 'issues' && github.event.action == 'labeled' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_REPO: ${{ github.repository }}
+        run: python .github/scripts/lookalike_triage.py reply

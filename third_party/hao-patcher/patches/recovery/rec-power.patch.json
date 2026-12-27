@@ -1,0 +1,58 @@
+{
+  "schema": 3,
+  "id": "rec-power",
+  "version": 1,
+  "summary": "Sets the Recovery's sleep policy at every boot (the Recovery keeps `pmset` settings only in RAM). On AC power the",
+  "status": "tested",
+  "pack": "recovery",
+  "stage": "recovery",
+  "part": "recovery",
+  "order_group": "recovery",
+  "order_rank": 100,
+  "tests": [
+    {
+      "kind": "inventory",
+      "detail": "declarative target paths valid for stage recovery"
+    }
+  ],
+  "effects": [
+    "delta:recovery"
+  ],
+  "states": [
+    "recovery"
+  ],
+  "provides": [
+    "patch:rec-power"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "install": [
+    {
+      "to": "usr/local/ssdtools/power.sh",
+      "from": "file:patches/recovery/files/rec-power/power.sh",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/recovery/files/rec-power/power.sh",
+        "note": "new file, copied from src/power.sh: sets the sleep policy at every boot"
+      },
+      "mode": "0755",
+      "owner": "root:wheel"
+    },
+    {
+      "to": "System/Library/LaunchDaemons/local.power.plist",
+      "from": "file:patches/recovery/files/rec-power/local.power.plist",
+      "origin": {
+        "kind": "hao",
+        "source": "patches/recovery/files/rec-power/local.power.plist",
+        "note": "new file, copied from src/local.power.plist: runs power.sh at load"
+      },
+      "mode": "0644",
+      "owner": "root:wheel"
+    }
+  ]
+}

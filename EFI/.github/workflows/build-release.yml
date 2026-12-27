@@ -1,0 +1,811 @@
+name: CI - Build BridgePatcher
+
+on:
+  push:
+  workflow_dispatch: {}
+  release:
+    types: [published]
+
+
+permissions:
+  contents: write
+
+# macOS runners are limited and GitHub has no job priority, so a pile of nightly builds
+# could keep a release build waiting for hours. Nightlies (push, manual run) therefore
+# replace each other per branch: a newer push cancels the older nightly of the same
+# branch. Every release build gets a group of its own (per run, not per tag), so it never
+# waits for or cancels another build, even one of the same tag published again; when one
+# starts, the make-room job below clears the macOS runners for it (see there).
+concurrency:
+  group: build-${{ github.event_name == 'release' && format('release-{0}', github.run_id) || format('nightly-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+jobs:
+  # Nothing is built, signed or uploaded while a license or attribution violation or
+  # malware is present (see build-gate.yml). The gate opens again once it is fixed.
+  gate:
+    name: Build gate
+    uses: ./.github/workflows/build-gate.yml
+    permissions:
+      contents: read
+      issues: read
+
+  # Release builds only: if the release already has every package this workflow uploads,
+  # built by this workflow for this tag from the commit the tag points to now, the build
+  # is skipped (no macOS runner needed) and the run goes straight on. Anything missing,
+  # stale (e.g. the tag was moved to a fixed commit) or unreadable means a normal build.
+  # GitHub also lists SHA256SUMS (sha256sums.yml) and the two source archives, which this
+  # workflow doesn't upload. Never fails: on any error it builds.
+  check-assets:
+    name: Check if the release already has its packages
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read       # read the release and its assets
+      attestations: read   # look up the build provenance of the packages
+    outputs:
+      complete: ${{ steps.check.outputs.complete }}
+    steps:
+      - name: Check the release's packages and their build provenance
+        id: check
+        uses: actions/github-script@v8
+        env:
+          RELEASE_ID: ${{ github.event.release.id }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const PACKAGES = ['AutoPkg-Assets.pkg', 'BridgePatcher.pkg', 'BridgePatcher-Uninstaller.pkg'];
+            const BUNDLE = 'BridgePatcher.pkg.sigstore.json';
+            const tag = process.env.RELEASE_TAG;
+            const want = {
+              workflow: '.github/workflows/build-release.yml',
+              repository: `${context.serverUrl}/${owner}/${repo}`.toLowerCase(),
+              ref: `refs/tags/${tag}`,
+              commit: context.sha,
+            };
+            core.setOutput('complete', 'false');
+
+            // The build provenance statement of a Sigstore bundle, if it's for this
+            // workflow, this tag and this commit; otherwise null.
+            function statement(bundle) {
+              try {
+                const st = JSON.parse(Buffer.from(bundle.dsseEnvelope.payload, 'base64').toString('utf8'));
+                const wf = st.predicate.buildDefinition.externalParameters.workflow;
+                const commits = (st.predicate.buildDefinition.resolvedDependencies || [])
+                  .map(d => d.digest && d.digest.gitCommit);
+                if (wf.path !== want.workflow || String(wf.repository).toLowerCase() !== want.repository
+                    || wf.ref !== want.ref || !commits.includes(want.commit)) return null;
+                return st;
+              } catch { return null; }
+            }
+            const covers = (st, name, digest) => st.subject.some(s => s.name === name && `sha256:${s.digest.sha256}` === digest);
+
+            try {
+              const assets = await github.paginate(github.rest.repos.listReleaseAssets,
+                { owner, repo, release_id: Number(process.env.RELEASE_ID), per_page: 100 });
+              const byName = new Map(assets.filter(a => a.state === 'uploaded').map(a => [a.name, a]));
+              const missing = [...PACKAGES, BUNDLE].filter(n => !byName.has(n));
+              if (missing.length) { core.info(`Not on the release yet: ${missing.join(', ')}. Building.`); return; }
+
+              // Each package must have an attestation stored with GitHub for its exact
+              // SHA-256, from this workflow, this tag and the commit the tag points to now.
+              for (const name of PACKAGES) {
+                const digest = byName.get(name).digest;
+                if (!/^sha256:[0-9a-f]{64}$/.test(digest || '')) { core.info(`No SHA-256 for ${name}. Building.`); return; }
+                let atts = [];
+                try {
+                  atts = (await github.request('GET /repos/{owner}/{repo}/attestations/{subject_digest}',
+                    { owner, repo, subject_digest: digest, per_page: 100 })).data.attestations || [];
+                } catch (e) { if (e.status !== 404) throw e; }
+                if (!atts.some(a => { const st = statement(a.bundle); return st && covers(st, name, digest); })) {
+                  core.info(`${name} wasn't built by this workflow from ${want.commit.slice(0, 7)} for ${tag}. Building.`);
+                  return;
+                }
+              }
+
+              // The bundle next to the installer is what the in-app updater checks, so it
+              // must be for these exact packages too.
+              const res = await github.request('GET /repos/{owner}/{repo}/releases/assets/{asset_id}',
+                { owner, repo, asset_id: byName.get(BUNDLE).id, headers: { accept: 'application/octet-stream' } });
+              const st = statement(JSON.parse(Buffer.from(res.data).toString('utf8')));
+              if (!st || !PACKAGES.every(n => covers(st, n, byName.get(n).digest))) {
+                core.info(`${BUNDLE} doesn't match the packages on the release. Building.`);
+                return;
+              }
+            } catch (e) {
+              core.warning(`Couldn't check the release's packages, building: ${e.message}`);
+              return;
+            }
+
+            core.setOutput('complete', 'true');
+            core.notice(`${tag} already has all packages, built from ${want.commit.slice(0, 7)} by this workflow. Skipping the build.`);
+            await core.summary.addRaw(`### Build skipped\n\n${tag} already has ${[...PACKAGES, BUNDLE].map(n => '`' + n + '`').join(', ')}, ` +
+              `built by this workflow for this tag from ${want.commit}.`).write();
+
+  # Release builds only: make room on the macOS runners. Every nightly build of this
+  # workflow that is still waiting or running is cancelled. If the other runs that use
+  # macOS runners (any workflow, including this release's own checks) would also leave
+  # no runner free (MACOS_RUNNER_LIMIT), they're cancelled too. The resume job at the end
+  # re-runs every run cancelled here once the build is done. Never fails the release; if
+  # a run can't be looked at or cancelled, it's only logged.
+  make-room:
+    name: Make room on the macOS runners for the release
+    needs: check-assets
+    if: github.event_name == 'release' && needs.check-assets.outputs.complete != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write    # cancel workflow runs
+      contents: read    # read the workflow files of other runs
+    outputs:
+      cancelled: ${{ steps.cancel.outputs.cancelled }}
+    env:
+      # Concurrent macOS jobs the account can run at once (GitHub Free and Team: 5).
+      MACOS_RUNNER_LIMIT: "5"
+    steps:
+      - name: Cancel nightly builds and other macOS runs
+        id: cancel
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const limit = Number(process.env.MACOS_RUNNER_LIMIT) || 5;
+            const isMac = labels => (labels || []).some(l => /macos/i.test(l));
+            core.setOutput('cancelled', '[]');
+
+            let workflowId;
+            try {
+              workflowId = (await github.rest.actions.getWorkflowRun({ owner, repo, run_id: context.runId })).data.workflow_id;
+            } catch (e) {
+              core.warning(`Couldn't look up this workflow, nothing cancelled: ${e.message}`);
+              return;
+            }
+
+            // Every other run that hasn't finished yet.
+            const runs = new Map();
+            for (const status of ['requested', 'waiting', 'pending', 'queued', 'in_progress']) {
+              try {
+                const list = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+                  { owner, repo, status, per_page: 100 });
+                for (const r of list) if (r.id !== context.runId) runs.set(r.id, r);
+              } catch (e) { core.warning(`Couldn't list ${status} runs: ${e.message}`); }
+            }
+
+            // Does a workflow file use macOS runners? Jobs that wait for other jobs don't
+            // exist yet, so their runner can only be seen in the file.
+            const fileCache = new Map();
+            async function fileUsesMac(r) {
+              const key = `${r.path}@${r.head_sha}`;
+              if (!fileCache.has(key)) {
+                let uses = false;
+                try {
+                  const f = await github.rest.repos.getContent({ owner, repo, path: r.path, ref: r.head_sha });
+                  uses = /\bmacos-(\d+|latest)\b/.test(Buffer.from(f.data.content || '', 'base64').toString('utf8'));
+                } catch (e) { core.warning(`Couldn't read ${r.path} of run ${r.id}: ${e.message}`); }
+                fileCache.set(key, uses);
+              }
+              return fileCache.get(key);
+            }
+
+            const nightlies = [], macRuns = [];
+            let macJobs = 0;
+            for (const r of runs.values()) {
+              const ownWorkflow = r.workflow_id === workflowId;
+              if (ownWorkflow && r.event === 'release') continue;   // other release builds keep running
+              if (ownWorkflow) { nightlies.push(r); continue; }
+              let jobs = [];
+              try {
+                jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,
+                  { owner, repo, run_id: r.id, filter: 'latest', per_page: 100 });
+              } catch (e) { core.warning(`Couldn't list the jobs of run ${r.id}: ${e.message}`); }
+              const waitingMac = jobs.filter(j => j.status !== 'completed' && isMac(j.labels)).length;
+              if (waitingMac) { macJobs += waitingMac; macRuns.push(r); }
+              else if (await fileUsesMac(r)) { macJobs += 1; macRuns.push(r); }
+            }
+
+            const toCancel = [...nightlies];
+            if (macJobs >= limit) toCancel.push(...macRuns);
+            core.info(`${nightlies.length} nightly build(s); ${macJobs} macOS job(s) of other runs, limit ${limit}: ` +
+              (macJobs >= limit ? 'cancelling them too.' : 'leaving them running.'));
+
+            const cancelled = [], lines = [];
+            for (const r of toCancel) {
+              try {
+                await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: r.id });
+                cancelled.push(r.id);
+                lines.push(`- [${r.name} #${r.run_number}](${r.html_url}) (${r.event}, ${r.status}, ${r.head_branch || r.head_sha.slice(0, 7)})`);
+              } catch (e) { core.warning(`Couldn't cancel run ${r.id}: ${e.message}`); }
+            }
+            core.setOutput('cancelled', JSON.stringify(cancelled));
+            core.info(`Cancelled ${cancelled.length} run(s); they're re-run once the build is done.`);
+            if (lines.length) {
+              await core.summary.addRaw(['### Runs cancelled to make room for this release',
+                '', 'They are re-run once the build is done.', '', ...lines].join('\n')).write();
+            }
+
+  # Builds on the arm64 runner first. If that fails (and the gate passed, so there are no
+  # violations), build-x64 below retries the same steps on the Intel runner of the same
+  # macOS version. Keep both runs-on labels on the same macOS version when bumping it.
+  # The committed .bridgepatcher-venv is universal2, so it runs on both architectures.
+  build:
+    name: Build BridgePatcher
+    # check-assets and make-room are skipped for nightlies, so for them only the gate
+    # decides whether to build.
+    needs: [gate, check-assets, make-room]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' &&
+      needs.check-assets.outputs.complete != 'true'
+    runs-on: macos-15
+    permissions: &build-permissions
+      contents: write      # upload the packages to the release
+      id-token: write      # Sigstore signing certificate for the build attestation
+      attestations: write  # store the build attestation with GitHub
+    # A failure here isn't final: build-x64 takes over, and the run only fails if that
+    # fails too. Whether this job got through every step is reported by `built`.
+    continue-on-error: true
+    outputs:
+      built: ${{ steps.built.outputs.built }}
+
+    env: &build-env
+      # GitHub Information
+      branch: ${{ github.ref }}
+      commiturl: ${{ github.event_name == 'push' && github.event.head_commit.url || github.event_name == 'release' && github.event.release.html_url || format('{0}/{1}/commit/{2}', github.server_url, github.repository, github.sha) }}
+      commitdate: ${{ github.event_name == 'push' && github.event.head_commit.timestamp || github.event_name == 'release' && github.event.release.published_at || '' }}
+
+      # Authenticates the GitHub API calls made by Build-Project.command (release guard,
+      # PatcherSupportPkg checksum lookup). Anonymous calls from shared macOS runners
+      # often hit the 60 requests/hour limit and fail with HTTP 403.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Release guard
+      IGNORE_RELEASE_ARGS: ${{ github.event_name != 'release' && '--ignore-release' || '' }}
+
+      # Only release builds are uploaded to a release and get a published checksum. Every
+      # other build (push, manual run) is a nightly: its installer warns that it's an
+      # untested, unverified nightly build instead of reporting a checksum mismatch.
+      NIGHTLY_BUILD_ARGS: ${{ github.event_name != 'release' && '--nightly-build' || '' }}
+    steps: &build-steps
+      - name: Checkout BridgePatcher
+        uses: actions/checkout@v4
+        with:
+          # Nothing here pushes; keep the write token out of .git/config
+          persist-credentials: false
+
+      # The exact version is pinned in .python-version and updated by update-python.yml
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      
+      - name: Import BridgePatcher signing identity
+        # Fail fast instead of hanging until the 6-hour job limit if any
+        # `security` call ever blocks on an interactive authorization prompt.
+        timeout-minutes: 5
+        env:
+          SIGNING_CERTIFICATES_P12: ${{ secrets.BRIDGEPATCHER_SIGNING_P12 }}
+          SIGNING_CERTIFICATES_PASSWORD: ${{ secrets.BRIDGEPATCHER_SIGNING_P12_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          : "${SIGNING_CERTIFICATES_P12:?Missing signing certificate secret}"
+          : "${SIGNING_CERTIFICATES_PASSWORD:?Missing signing certificate password}"
+
+          KEYCHAIN="$RUNNER_TEMP/bridgepatcher-signing.keychain-db"
+          P12="$RUNNER_TEMP/bridgepatcher-signing.p12"
+          ROOT_CA="$GITHUB_WORKSPACE/ci_tooling/certificates/BridgePatcher-Root-CA.crt.pem"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          if [ ! -f "$ROOT_CA" ]; then
+            echo "::error::Root CA certificate not found."
+            exit 1
+          fi
+
+          # Decode the PKCS#12 signing identity.
+          printf '%s' "$SIGNING_CERTIFICATES_P12" \
+            | base64 -D > "$P12"
+
+          shasum -a 256 "$P12"
+
+          # Preserve the runner's original keychain search list.
+          security list-keychains -d user \
+            | sed 's/^[[:space:]]*"\(.*\)"[[:space:]]*$/\1/' \
+            > "$RUNNER_TEMP/original-keychains.txt"
+
+          # Create and unlock the temporary keychain.
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+          # Import the private signing identity.
+          security import "$P12" \
+            -k "$KEYCHAIN" \
+            -P "$SIGNING_CERTIFICATES_PASSWORD" \
+            -T /usr/bin/codesign
+
+          # Permit Apple's signing tools to access the private key.
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN" > /dev/null
+
+          sudo security add-trusted-cert \
+            -d \
+            -r trustRoot \
+            -p codeSign \
+            -k /Library/Keychains/System.keychain \
+            "$ROOT_CA"
+
+          # Add the temporary keychain to the user's search list.
+          set --
+          while IFS= read -r existing_keychain; do
+            [ -n "$existing_keychain" ] && set -- "$@" "$existing_keychain"
+          done < "$RUNNER_TEMP/original-keychains.txt"
+
+          security list-keychains -d user -s "$KEYCHAIN" "$@"
+
+          # Find the signing identity.
+          IDENTITY_OUTPUT="$(security find-identity -v -p codesigning "$KEYCHAIN")"
+          printf '%s\n' "$IDENTITY_OUTPUT"
+
+          IDENTITY_HASHES="$(
+            printf '%s\n' "$IDENTITY_OUTPUT" |
+            awk '/^[[:space:]]*[0-9]+\)/ { print $2 }'
+          )"
+
+          IDENTITY_COUNT="$(
+            printf '%s\n' "$IDENTITY_HASHES" |
+            awk 'NF { count++ } END { print count+0 }'
+          )"
+
+          if [ "$IDENTITY_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly one valid signing identity, found $IDENTITY_COUNT."
+            exit 1
+          fi
+
+          CERT_SHA1="$(
+            printf '%s\n' "$IDENTITY_HASHES" |
+            awk 'NF { print; exit }'
+          )"
+
+          echo "Signing certificate SHA-1: $CERT_SHA1"
+
+          # The helper pins the SHA-256 of the certificate. The SHA-1 above only picks
+          # the identity's certificate out of the keychain (that's how codesign and
+          # security name identities); the pin is taken from that certificate itself.
+          CERT_DIR="$RUNNER_TEMP/keychain-certificates"
+          mkdir -p "$CERT_DIR"
+          security find-certificate -a -p "$KEYCHAIN" \
+            | awk -v dir="$CERT_DIR" '/-----BEGIN CERTIFICATE-----/ { n++ } n { print > (dir "/" n ".pem") }'
+          CERT_SHA256=""
+          for pem in "$CERT_DIR"/*.pem; do
+            fingerprint() { openssl x509 -in "$pem" -noout -fingerprint "$1" | sed 's/^.*=//; s/://g' | tr '[:lower:]' '[:upper:]'; }
+            if [ "$(fingerprint -sha1)" = "$CERT_SHA1" ]; then
+              CERT_SHA256="$(fingerprint -sha256)"
+            fi
+          done
+          rm -rf "$CERT_DIR"
+          if ! printf '%s' "$CERT_SHA256" | grep -Eqx '[0-9A-F]{64}'; then
+            echo "::error::Couldn't determine the SHA-256 of the signing certificate."
+            exit 1
+          fi
+          echo "Signing certificate SHA-256: $CERT_SHA256"
+
+          # Make the identity and fingerprint available to subsequent steps.
+          echo "APPLICATION_SIGNING_IDENTITY=$CERT_SHA1" >> "$GITHUB_ENV"
+          echo "BRIDGEPATCHER_CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+
+          # Remove the temporary PKCS#12 file.
+          rm -f "$P12"
+
+      - name: Build privileged helper with certificate pin
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          make -C ci_tooling/privileged_helper_tool \
+            clean release \
+            CERT_SHA256="$BRIDGEPATCHER_CERT_SHA256"
+
+
+      - name: Prepare Assets (--prepare-assets)
+        run: >
+          source .bridgepatcher-venv/bin/activate && ./Build-Project.command
+          --run-as-individual-steps --reset-dmg-cache
+          --prepare-assets
+          $IGNORE_RELEASE_ARGS
+          --use-python-openssl
+          --application-signing-identity "$APPLICATION_SIGNING_IDENTITY"
+
+      - name: Prepare Application (--prepare-application) (Release)
+        if: github.event_name == 'release'
+        run: >
+            source .bridgepatcher-venv/bin/activate && ./Build-Project.command
+            --git-branch "$branch" --git-commit-url "$commiturl" --git-commit-date "$commitdate"
+            --reset-pyinstaller-cache
+            --run-as-individual-steps
+            --use-python-openssl
+            --prepare-application
+            --application-signing-identity "$APPLICATION_SIGNING_IDENTITY"
+      - name: Prepare Application (--prepare-application) (Artifacts)
+        if: github.event_name != 'release'
+        run: >
+          source .bridgepatcher-venv/bin/activate && ./Build-Project.command
+          --git-branch "$branch" --git-commit-url "$commiturl" --git-commit-date "$commitdate"
+          --reset-pyinstaller-cache
+          --run-as-individual-steps
+          --prepare-application
+          $IGNORE_RELEASE_ARGS
+          --use-python-openssl
+          --application-signing-identity "$APPLICATION_SIGNING_IDENTITY" 
+
+      # The helper refuses to run at all if it isn't signed with the certificate it pins
+      # (CERT_SHA256 above), which would break every root operation of this build. So
+      # check the signed helper before it's packaged.
+      - name: Check the helper's certificate pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          HELPER=ci_tooling/privileged_helper_tool/com.bridgepatcher.privileged-helper
+          CERT_PREFIX="$RUNNER_TEMP/helper-certificate"
+          codesign --verify --strict "$HELPER"
+          codesign -d --extract-certificates="$CERT_PREFIX" "$HELPER"
+          SIGNED_SHA256="$(shasum -a 256 "${CERT_PREFIX}0" | awk '{ print toupper($1) }')"
+          rm -f "$CERT_PREFIX"*
+          echo "Helper signed with certificate SHA-256 $SIGNED_SHA256, pinned $BRIDGEPATCHER_CERT_SHA256"
+          if [ "$SIGNED_SHA256" != "$BRIDGEPATCHER_CERT_SHA256" ]; then
+            echo "::error::The helper is signed with another certificate than the one it pins - it would refuse to run."
+            exit 1
+          fi
+
+      - name: Prepare Package (--prepare-package)
+        run: >
+          source .bridgepatcher-venv/bin/activate && ./Build-Project.command
+          --run-as-individual-steps
+          --prepare-package
+          $IGNORE_RELEASE_ARGS
+          $NIGHTLY_BUILD_ARGS
+          --use-python-openssl
+          --installer-signing-identity "$APPLICATION_SIGNING_IDENTITY"
+          --notarization-apple-id "${NOTARIZATION_APPLE_ID:-}" --notarization-team-id "${NOTARIZATION_TEAM_ID:-}"
+
+      # Build provenance of the packages, checked by the in-app updater before it offers
+      # or installs an update (bridgepatcher/support/attestation.py). Signed through
+      # Sigstore with a certificate for this workflow run, this release's tag and the
+      # "release" trigger, so a package uploaded any other way has none. Created before
+      # the upload, so the packages never appear on the release without it.
+      - name: Attest build provenance
+        id: attest
+        if: github.event_name == 'release'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ./dist/AutoPkg-Assets.pkg
+            ./dist/BridgePatcher.pkg
+            ./dist/BridgePatcher-Uninstaller.pkg
+
+      # The app refuses an update whose attestation doesn't verify, so check it here
+      # with the app's own code first: if it fails, nothing is uploaded and the release
+      # is taken down, instead of users being unable to update in-app.
+      - name: Verify build attestation like the app
+        if: github.event_name == 'release'
+        env:
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: >
+          .bridgepatcher-venv/bin/python3 -I .github/scripts/verify_attestation.py
+          --bundle "$ATTESTATION_BUNDLE" --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+          ./dist/AutoPkg-Assets.pkg ./dist/BridgePatcher.pkg ./dist/BridgePatcher-Uninstaller.pkg
+
+      - name: Upload AutoPkg Package to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPkg-Assets.pkg
+          path: ./dist/AutoPkg-Assets.pkg
+          # The arm64 attempt may have uploaded it before failing.
+          overwrite: true
+
+      - name: Upload Installation Package to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BridgePatcher.pkg
+          path: ./dist/BridgePatcher.pkg
+          # The arm64 attempt may have uploaded it before failing.
+          overwrite: true
+
+      - name: Upload Uninstaller Package to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BridgePatcher-Uninstaller.pkg
+          path: ./dist/BridgePatcher-Uninstaller.pkg
+          # The arm64 attempt may have uploaded it before failing.
+          overwrite: true
+
+      - name: Upload packages to Release
+        if: github.event_name == 'release'
+        # Uses the preinstalled GitHub CLI instead of a third-party action,
+        # which avoids the Node `url.parse()` deprecation warning (DEP0169).
+        # Checksums are published separately as SHA256SUMS by sha256sums.yml.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          # The attestation covers all three packages. It goes next to the installer,
+          # where the in-app updater looks for it.
+          cp "$ATTESTATION_BUNDLE" ./dist/BridgePatcher.pkg.sigstore.json
+
+          # --clobber: if an earlier attempt was taken down after uploading only some of the
+          # packages, publishing the release again replaces them instead of failing.
+          gh release upload "$RELEASE_TAG" \
+            ./dist/AutoPkg-Assets.pkg \
+            ./dist/BridgePatcher.pkg \
+            ./dist/BridgePatcher-Uninstaller.pkg \
+            ./dist/BridgePatcher.pkg.sigstore.json \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"
+
+      - name: Mark build as complete
+        id: built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+  # Fallback: same steps on the Intel (x64) runner of the same macOS version, only when the
+  # gate passed (no violations) and the arm64 build didn't get through (and wasn't skipped
+  # because the release already has its packages).
+  build-x64:
+    name: Build BridgePatcher (x64 fallback)
+    needs: [gate, check-assets, build]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' &&
+      needs.check-assets.outputs.complete != 'true' &&
+      needs.build.outputs.built != 'true'
+    runs-on: macos-15-intel
+    permissions: *build-permissions
+    env: *build-env
+    steps: *build-steps
+
+  # Re-runs every run that make-room cancelled, once the build is done (also if it failed
+  # or was cancelled), so no check or nightly is lost.
+  resume:
+    name: Re-run the runs cancelled for the release
+    needs: [make-room, build, build-x64]
+    if: >-
+      always() && github.event_name == 'release' &&
+      needs.make-room.outputs.cancelled != '' && needs.make-room.outputs.cancelled != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write   # re-run workflow runs
+    steps:
+      - name: Re-run cancelled runs
+        uses: actions/github-script@v8
+        env:
+          CANCELLED: ${{ needs.make-room.outputs.cancelled }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            let ids = [];
+            try { ids = JSON.parse(process.env.CANCELLED || '[]'); } catch { ids = []; }
+            const sleep = ms => new Promise(res => setTimeout(res, ms));
+            const lines = [];
+            for (const id of ids.filter(Number.isInteger)) {
+              try {
+                // A run can only be re-run once it has finished cancelling.
+                let run;
+                for (let i = 0; i < 12; i++) {
+                  run = (await github.rest.actions.getWorkflowRun({ owner, repo, run_id: id })).data;
+                  if (run.status === 'completed') break;
+                  await sleep(10000);
+                }
+                if (run.status !== 'completed') { core.warning(`Run ${id} hasn't finished cancelling; not re-run.`); continue; }
+                if (run.conclusion !== 'cancelled') { core.info(`Run ${id} finished (${run.conclusion}) before it was cancelled; not re-run.`); continue; }
+                await github.rest.actions.reRunWorkflow({ owner, repo, run_id: id });
+                lines.push(`- [${run.name} #${run.run_number}](${run.html_url})`);
+              } catch (e) { core.warning(`Couldn't re-run run ${id}: ${e.message}`); }
+            }
+            core.info(`Re-ran ${lines.length} of ${ids.length} run(s).`);
+            if (lines.length) await core.summary.addRaw(['### Re-ran the runs cancelled for this release', '', ...lines].join('\n')).write();
+
+  # Once a release build gets through (built and uploaded, or skipped because the release
+  # already has its packages), the takedown reports opened for that release earlier
+  # (label release-build-failed, see takedown below) are closed with a comment.
+  close-failure-reports:
+    name: Close the release's failure reports
+    needs: [gate, check-assets, build, build-x64]
+    if: >-
+      always() && github.event_name == 'release' && needs.gate.result == 'success' &&
+      (needs.check-assets.outputs.complete == 'true' ||
+       needs.build.outputs.built == 'true' || needs.build-x64.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write   # comment on and close the reports
+    steps:
+      - name: Close open reports for this release
+        uses: actions/github-script@v8
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          SKIPPED: ${{ needs.check-assets.outputs.complete }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const LABEL = 'release-build-failed';
+            const tag = process.env.RELEASE_TAG;
+            const marker = `<!-- release-build-failed:${tag} -->`;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const code = s => '`' + String(s).replace(/`/g, "'") + '`';
+
+            let open = [];
+            try {
+              open = (await github.paginate(github.rest.issues.listForRepo,
+                { owner, repo, state: 'open', labels: LABEL, per_page: 100 }))
+                .filter(i => !i.pull_request && (i.body || '').includes(marker));
+            } catch (e) { core.warning(`Couldn't list the failure reports: ${e.message}`); return; }
+            if (!open.length) { core.info(`No open failure report for ${tag}.`); return; }
+
+            const how = process.env.SKIPPED === 'true'
+              ? ['it already has all its packages, built from this tag', 'es hat bereits alle Pakete, gebaut aus diesem Tag']
+              : ['its packages were built and uploaded', 'seine Pakete wurden gebaut und hochgeladen'];
+            const body = [
+              `**English:** Release ${code(tag)} was published again and ${how[0]}, so this is fixed. Closing. Build run: ${runUrl}`,
+              '',
+              `**Deutsch:** Release ${code(tag)} wurde erneut veröffentlicht und ${how[1]}, damit ist das behoben. Wird geschlossen. Build-Lauf: ${runUrl}`,
+            ].join('\n');
+
+            for (const issue of open) {
+              try {
+                await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body });
+                await github.rest.issues.update({ owner, repo, issue_number: issue.number, state: 'closed', state_reason: 'completed' });
+                core.info(`Closed #${issue.number}`);
+              } catch (e) { core.warning(`Couldn't close #${issue.number}: ${e.message}`); }
+            }
+
+  # If a published release couldn't be built or its packages couldn't be uploaded, the
+  # release would stay up as "Latest" without (all of) its packages, and users and the
+  # updater would get nothing. So it is taken down: turned back into a draft, the same way
+  # release-version-check.yml does it. That hides it from users and the updater but keeps
+  # the tag, the text and anything already uploaded. The newest remaining published release
+  # becomes "Latest" again, and an issue says which step failed and why.
+  # To retry: fix the problem (move the tag to the fixed commit if the code was at fault)
+  # and publish the draft again - that starts a fresh build.
+  takedown:
+    name: Take down release if the build failed
+    needs: [gate, check-assets, build, build-x64]
+    # A skipped build (the release already has its packages) isn't a failure.
+    if: >-
+      always() && github.event_name == 'release' &&
+      (needs.gate.result != 'success' ||
+       (needs.check-assets.outputs.complete != 'true' &&
+        needs.build.outputs.built != 'true' && needs.build-x64.result != 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # turn the release back into a draft, set "Latest"
+      issues: write     # report why
+      actions: read     # find the failed jobs and steps of this run
+      checks: read      # read their error messages
+    steps:
+      - name: Take down the release and report why
+        uses: actions/github-script@v8
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+          # arm64 built -> success; otherwise the x64 fallback's result, or the arm64 job's
+          # if the fallback never ran (e.g. the run was cancelled).
+          BUILD_RESULT: ${{ needs.build.outputs.built == 'true' && 'success' || (needs.build-x64.result != 'skipped' && needs.build-x64.result) || needs.build.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const LABEL = 'release-build-failed';
+            const PING_MAINTAINERS = ['albert-steinhof', 'gandolf243'];
+            const rel = context.payload.release;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}/attempts/${context.runAttempt}`;
+            const code = s => '`' + String(s).replace(/`/g, "'") + '`';
+
+            // ---- Why did it fail? --------------------------------------------------
+            // Failed jobs of this run (the gate's jobs are listed as "Build gate / ..."),
+            // their failed steps, and the ::error:: messages they printed.
+            const reasons = [];
+            try {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt,
+                { owner, repo, run_id: context.runId, attempt_number: context.runAttempt, per_page: 100 });
+              for (const job of jobs) {
+                if (!['failure', 'cancelled', 'timed_out'].includes(job.conclusion)) continue;
+                const steps = (job.steps || []).filter(s => ['failure', 'cancelled', 'timed_out'].includes(s.conclusion));
+                let errors = [];
+                try {
+                  const ann = await github.paginate(github.rest.checks.listAnnotations,
+                    { owner, repo, check_run_id: job.id, per_page: 100 });
+                  errors = ann.filter(a => a.annotation_level === 'failure')
+                    .map(a => a.message.trim().split('\n').slice(0, 5).join('\n').slice(0, 600));
+                } catch (e) { core.warning(`Couldn't read errors of ${job.name}: ${e.message}`); }
+                reasons.push({ job: job.name, url: job.html_url, conclusion: job.conclusion,
+                  steps: steps.map(s => s.name), errors: [...new Set(errors)].slice(0, 10) });
+              }
+            } catch (e) { core.warning(`Couldn't list the jobs of this run: ${e.message}`); }
+
+            const gate = process.env.GATE_RESULT, build = process.env.BUILD_RESULT;
+            const headline = gate !== 'success'
+              ? `The build gate didn't pass (${gate}), so nothing was built or uploaded.`
+              : build === 'cancelled' ? 'The build was cancelled before its packages were uploaded.'
+              : 'Building or uploading the packages failed.';
+
+            // ---- Take down -------------------------------------------------------------
+            let takenDown = false, takedownError = '';
+            try {
+              await github.rest.repos.updateRelease({ owner, repo, release_id: rel.id, draft: true });
+              takenDown = true;
+              core.warning(`Took down ${rel.tag_name} (now a draft): ${headline}`);
+            } catch (e) {
+              takedownError = e.message;
+              core.error(`Couldn't take down ${rel.tag_name}: ${e.message}`);
+            }
+
+            // Make the newest remaining published (non-pre)release "Latest" again explicitly,
+            // in case "Latest" had been pinned to the release that was just taken down.
+            let latest = null;
+            if (takenDown && !rel.prerelease) {
+              try {
+                const all = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+                latest = all.filter(r => !r.draft && !r.prerelease && r.id !== rel.id)
+                  .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0] || null;
+                if (latest) await github.rest.repos.updateRelease({ owner, repo, release_id: latest.id, make_latest: 'true' });
+              } catch (e) { core.warning(`Couldn't set the previous release as Latest: ${e.message}`); latest = null; }
+            }
+
+            // ---- Report ----------------------------------------------------------------
+            const details = [];
+            for (const r of reasons) {
+              details.push(`### [${r.job}](${r.url}) – ${r.conclusion}`);
+              if (r.steps.length) details.push(`Failed step(s): ${r.steps.map(code).join(', ')}`);
+              if (r.errors.length) details.push('', '```', ...r.errors, '```');
+              details.push('');
+            }
+            if (!details.length) details.push('_Couldn\'t determine the failed steps; see the run log._', '');
+
+            const state = takenDown
+              ? `It was **taken down**: it's a draft again, so users and the updater no longer see it. Its tag, text and any files already uploaded are kept.${latest ? ` ${code(latest.tag_name)} is "Latest" again.` : ''}`
+              : `It could **not** be taken down (${takedownError}) – please turn it into a draft or delete it by hand.`;
+            const stateDe = takenDown
+              ? `Es wurde **zurückgezogen**: Es ist wieder ein Entwurf, Nutzer und der Updater sehen es nicht mehr. Tag, Text und bereits hochgeladene Dateien bleiben erhalten.${latest ? ` ${code(latest.tag_name)} ist wieder "Latest".` : ''}`
+              : `Es konnte **nicht** zurückgezogen werden (${takedownError}) – bitte von Hand in einen Entwurf umwandeln oder löschen.`;
+
+            const mentions = [...new Set([...PING_MAINTAINERS, rel.author && rel.author.login].filter(Boolean)
+              .map(u => u.toLowerCase()))].map(u => `@${u}`).join(', ');
+            const body = [
+              `<!-- release-build-failed:${rel.tag_name} -->`, mentions, '',
+              `**English:** Release [${code(rel.tag_name)}](${rel.html_url}) was published, but its packages couldn't be built or uploaded. ${headline} ${state} To retry, fix the problem (move the tag to the fixed commit if the code was at fault) and publish the draft again; that starts a new build.`,
+              '',
+              `**Deutsch:** Release [${code(rel.tag_name)}](${rel.html_url}) wurde veröffentlicht, aber seine Pakete konnten nicht gebaut oder hochgeladen werden. ${stateDe} Zum erneuten Versuch das Problem beheben (bei einem Code-Fehler den Tag auf den korrigierten Commit verschieben) und den Entwurf erneut veröffentlichen; das startet einen neuen Build.`,
+              '', '## Why it failed', '', ...details, `Build run: ${runUrl}`,
+            ].join('\n').slice(0, 65000);
+
+            await core.summary.addRaw([`### ${takenDown ? '⬇️ Release taken down' : '❌ Release could not be taken down'}: ${code(rel.tag_name)}`,
+              '', headline, '', ...details].join('\n')).write();
+
+            try {
+              try {
+                await github.rest.issues.createLabel({ owner, repo, name: LABEL, color: 'b60205',
+                  description: 'A published release could not be built or uploaded and was taken down' });
+              } catch { /* already exists */ }
+              // One issue per tag: a second failure of the same release is added as a comment.
+              const open = await github.paginate(github.rest.issues.listForRepo,
+                { owner, repo, state: 'open', labels: LABEL, per_page: 100 });
+              const existing = open.find(i => !i.pull_request && (i.body || '').includes(`<!-- release-build-failed:${rel.tag_name} -->`));
+              if (existing) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body });
+                core.info(`Commented on #${existing.number}`);
+              } else {
+                const title = takenDown ? `Release ${rel.tag_name} taken down: build or upload failed`
+                  : `Release ${rel.tag_name} failed to build and could NOT be taken down`;
+                const issue = await github.rest.issues.create({ owner, repo, title, body, labels: [LABEL] });
+                core.info(`Opened issue #${issue.data.number}`);
+              }
+            } catch (e) { core.warning(`Couldn't open the issue: ${e.message}`); }
+
+            if (!takenDown) core.setFailed(`Release ${rel.tag_name} failed to build and couldn't be taken down.`);

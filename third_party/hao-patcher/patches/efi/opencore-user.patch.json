@@ -1,0 +1,96 @@
+{
+  "schema": 3,
+  "id": "opencore-user",
+  "version": 1,
+  "summary": "A machine's own OpenCore stays theirs (pack `user-opencore`): for a PC, or a Mac with a hand-made OpenCore, made with",
+  "status": "experimental",
+  "pack": "user-opencore",
+  "stage": "efi",
+  "part": "efi",
+  "after": [
+    {
+      "patch": "opencore-base",
+      "reason": "User OpenCore layers on base OpenCore tree"
+    },
+    {
+      "patch": "hao-opencore",
+      "reason": "User OpenCore merges user boot-args after hao-opencore"
+    }
+  ],
+  "order_group": "image",
+  "order_rank": 350,
+  "tests": [
+    {
+      "kind": "producer",
+      "detail": "late producer oc.bind-kernel-repairs validates target invariants"
+    }
+  ],
+  "effects": [
+    "delta:efi",
+    "late:oc.bind-kernel-repairs"
+  ],
+  "states": [
+    "efi"
+  ],
+  "provides": [
+    "patch:opencore-user"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": "any",
+    "firmware": "any"
+  },
+  "install": [
+    {
+      "to": "EFI/OC/config-yours.plist",
+      "from": "generated:opencore-user/EFI/OC/config-yours.plist",
+      "origin": {
+        "kind": "hao",
+        "note": "the user's own OpenCore configuration as it was, kept for this recipe and for them"
+      }
+    },
+    {
+      "to": "EFI/OC/Kexts/Lilu.kext",
+      "from": "artifact:oclp_source",
+      "origin": {
+        "kind": "oclp",
+        "row": "oclp_source",
+        "note": "only when their EFI has none: CryptexFixup and AMFIPass are Lilu plug-ins"
+      },
+      "tree": true
+    },
+    {
+      "to": "EFI/OC/Kexts/CryptexFixup.kext",
+      "from": "artifact:oclp_source",
+      "origin": {
+        "kind": "oclp",
+        "row": "oclp_source",
+        "note": "only when their EFI has none: without it the modified OS cryptex does not graft at boot"
+      },
+      "tree": true
+    },
+    {
+      "to": "EFI/OC/Kexts/AMFIPass.kext",
+      "from": "artifact:oclp_source",
+      "origin": {
+        "kind": "oclp",
+        "row": "oclp_source",
+        "note": "only when their EFI has none: AMFI accepts the image's ad hoc signed System files"
+      },
+      "tree": true
+    }
+  ],
+  "late": [
+    {
+      "id": "config",
+      "op": "oc.bind-kernel-repairs",
+      "path": "EFI/OC/config.plist",
+      "args": {
+        "changes": "[{\"do\":\"opencore.set\",\"group\":0,\"key\":[\"#hao\"],\"value\":\"placeholder until the function is written\"}]"
+      },
+      "reason": "only what macOS 27 needs is merged into their OpenCore; hao-opencore sets both values whole; the user's own choices win"
+    }
+  ]
+}

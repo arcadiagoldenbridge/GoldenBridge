@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "kind": "shaders",
+  "summary": "Declarative Metal shader cache request list compiled locally against the assembled System volume (replaces harvested shader_caches_golden_gate).",
+  "gpu_profiles": [
+    "metal/shaders/profiles/ivybridge.json"
+  ],
+  "libraries": [
+    {
+      "id": "quartzcore-default",
+      "bundle": "com.apple.QuartzCore",
+      "path": "System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",
+      "required": false
+    },
+    {
+      "id": "coreimage-default",
+      "bundle": "com.apple.CoreImage",
+      "path": "System/Library/Frameworks/CoreImage.framework/Versions/A/Resources/ci_stdlib.metallib",
+      "required": false
+    },
+    {
+      "id": "skylight-default",
+      "bundle": "com.apple.SkyLight",
+      "path": "System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib",
+      "required": false
+    },
+    {
+      "id": "mps-core",
+      "bundle": "com.apple.MetalPerformanceShaders.MPSCore",
+      "path": "System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSCore.framework/Versions/A/Resources/default.metallib",
+      "required": false
+    },
+    {
+      "id": "mps-ndarray",
+      "bundle": "com.apple.MetalPerformanceShaders.MPSNDArray",
+      "path": "System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSNDArray.framework/Versions/A/Resources/default.metallib",
+      "required": false
+    }
+  ]
+}

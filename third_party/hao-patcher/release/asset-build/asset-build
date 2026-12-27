@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Build one release asset of hao-patcher from this checkout and compare it with its input row.
+
+  asset-build list
+  asset-build ROW OUT [--hao-runtime CHECKOUT] [--oclp-upstream URL_OR_CLONE] [--with KEY=PATH]
+
+Writes the asset to OUT (a new folder; a file asset is OUT/NAME), then prints `SHA256 ROW` with the sha256 the row
+defines (release/lock.py, so a `# hash:` line applies) and exits 1 when it is not the row's. Needs Xcode
+(xcrun clang, codesign). metal27_installed also needs --rosetta-cache DIR. codeid_carrier also needs a clean hao-runtime checkout at the commit below; oclp_source
+clones upstream OCLP from the third_party/OpenCore-Legacy-Patcher submodule unless --oclp-upstream names a clone.
+"""
+import argparse
+import glob
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+TOP = Path(__file__).resolve().parents[2]
+LOCKS = ('release/inputs/golden/26B131', 'release/inputs/25G342', 'release/inputs/common')
+HAO_RUNTIME_CODEID = '33a0a0404d3f5c3008c79e295026ea99bee563eb'
+PY = [sys.executable, '-I']
+NOT_COMPARED = 3     # built, but nothing here to compare it with (a made-on-Mac row without the store)
+
+
+def run(*args):
+    subprocess.run([str(a) for a in args], cwd=TOP, check=True, stdout=subprocess.DEVNULL)
+
+
+def one(pattern):
+    found = glob.glob(str(pattern))
+    if len(found) != 1:
+        sys.exit('asset-build: expected one %s, found %d' % (pattern, len(found)))
+    return Path(found[0])
+
+
+def given(args):
+    """--with KEY=PATH, as release/build/build takes it (a target's "needs")."""
+    out = {}
+    for w in args.with_ or ():
+        k, sep, v = w.partition('=')
+        if not sep or not k or not v:
+            sys.exit('asset-build: --with takes KEY=PATH, not %s' % w)
+        out[k] = v
+    return out
+
+
+def target(name, *files, folder=False):
+    """A release/build/build target: its FILE (a file row), or a folder OUT holding FILES (a folder row, or folder=True)."""
+    def build(tmp, out, args):
+        made = runpy.run_path(str(TOP/'release'/'build'/'build'))['make'](name, tmp, given(args))
+        if len(files) == 1 and not folder:
+            return made/files[0]
+        out.mkdir()
+        for f in files:
+            (out/f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(made/f, out/f)
+        return out
+    return build
+
+
+def installer_boot(tmp, out, args):
+    """release/build/build installer-boot with the llvm_toolchain row's clang and lld-link (bin/llvm, LLVM 21.1.8, a multi-call
+    binary: release/build/build llvm-toolchain makes it) unless --with clang=PATH --with lld-link=PATH name others."""
+    w = given(args)
+    if not ('clang' in w and 'lld-link' in w):
+        L = runpy.run_path(str(TOP/'release/lock.py'))
+        llvm = TOP/L['rows'](lock_of('llvm_toolchain'))['llvm_toolchain'][1]/'bin'/'llvm'
+        if not llvm.is_file():
+            sys.exit('asset-build: installer_boot needs the llvm_toolchain row (release/build/build llvm-toolchain) or '
+                     '--with clang=PATH --with lld-link=PATH')
+        tools = Path(tmp)/'llvm'
+        tools.mkdir()
+        for n in ('clang', 'lld-link'):
+            if n not in w:
+                (tools/n).symlink_to(llvm)
+                w[n] = str(tools/n)
+    made = runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('installer-boot', tmp, w)
+    return made/'installer-boot.tar'
+
+
+def codeid(tmp, out, args):
+    if not args.hao_runtime:
+        sys.exit('asset-build: codeid_carrier needs --hao-runtime CHECKOUT (hao-runtime %s)' % HAO_RUNTIME_CODEID)
+    head = subprocess.run(['git', '-C', str(args.hao_runtime), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+    if head.stdout.strip() != HAO_RUNTIME_CODEID:
+        sys.exit('asset-build: %s is not hao-runtime %s' % (args.hao_runtime, HAO_RUNTIME_CODEID))
+    made = runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('codeid', tmp, {'hao-runtime': args.hao_runtime})
+    out.mkdir()
+    for f in ('carrier.o', 'libhao_codeid.a'):
+        shutil.copy(made/f, out/f)
+    return out
+
+
+def live_text(sub):
+    """src/metal/live-text build from the Apple inputs folder `live-text inputs` makes (--live-text-inputs)."""
+    def build(tmp, out, args):
+        if not args.live_text_inputs:
+            sys.exit('asset-build: %s needs --live-text-inputs DIR (src/metal/live-text/live-text inputs)' % sub)
+        blur = runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('helloblur', Path(tmp)/'blur')
+        run(*PY, 'metal/live-text/live-text', 'build', '--inputs', args.live_text_inputs, '--startup-library',
+            blur/'libhelloblur.dylib', '--output', Path(tmp)/'lt')
+        shutil.copytree(Path(tmp)/'lt'/sub, out, symlinks=True)
+        return out
+    return build
+
+
+def metal27(tmp, out, args):
+    """release/build/build metal27-installed: needs the 26B131 Rosetta cache (--rosetta-cache) and the row oclp_hardware (MetalOld);
+    the release publishes the compiled files and the cut's check, and the user's Mac makes Metal27 (src/metal/adapter/on-mac)."""
+    if not args.rosetta_cache:
+        sys.exit('asset-build: metal27_installed needs --rosetta-cache DIR (System/Library/dyld of the 26B131 Rosetta cryptex)')
+    made = runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('metal27-installed', tmp, {'rosetta-cache': args.rosetta_cache})
+    entry = json.load(open(TOP/'release/release-classes.json'))['rows']['metal27_installed']
+    for f in entry['include']:
+        (out/f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(made/f, out/f)
+    return out
+
+
+def metal_llvm(tmp, out, args):
+    """release/build/build metal-llvm: LLVM 15.0.7 from its pinned source release (about an hour); the row is its payload folder."""
+    made = runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('metal-llvm', tmp)
+    shutil.copytree(made/'payload', out, symlinks=True)
+    return out
+
+
+def kernel_binding(tmp, out, args):
+    """release/build/build kernel-repair-binding: the binding profile of the kernel repairs for the pinned Boot KC (the row's
+    published files; its build.json names the build's date)."""
+    made = runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('kernel-repair-binding', tmp)
+    out.mkdir()
+    for f in ('metadata-review.json', 'profile.json'):
+        shutil.copy(made/'binding'/f, out/f)
+    return out
+
+
+def intel_commpage(tmp, out, args):
+    """release/build/build intel-commpage: needs the 26B131 Rosetta cache (--rosetta-cache) and the row kdk's Kernel Debug Kit,
+    unpacked (--with kdk=DIR, its System/Library/Extensions); the row is the generated commpage_abi.hpp."""
+    w = given(args)
+    if not args.rosetta_cache or 'kdk' not in w:
+        sys.exit('asset-build: intel_commpage_abi needs --rosetta-cache DIR and --with kdk=DIR (release/build/build --list)')
+    w['rosetta-cache'] = str(args.rosetta_cache)
+    return runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('intel-commpage', tmp, w)/'build'/'commpage_abi.hpp'
+
+
+def oclp_source(tmp, out, args):
+    """release/build/build oclp-source, or the same archive from another OCLP clone (--oclp-upstream)."""
+    if args.oclp_upstream:
+        run(*PY, 'release/host-tools/oclp-source/oclp-source', 'oclp-source-rebuild', Path(tmp)/'a', '--upstream', args.oclp_upstream)
+        return Path(tmp)/'a'/'oclp-source.tar'
+    return runpy.run_path(str(TOP/'release'/'build'/'build'))['make']('oclp-source', tmp)/'oclp-source.tar'
+
+
+ASSETS = {
+    'display_state_shim': target('display-state', 'dss_shim.dylib'),
+    'io80211_compat': target('io80211', 'io80211_compat.dylib'),
+    'wifip2p_compat': target('wifip2p', 'wifip2p_compat.dylib'),
+    'corewifi_compat': target('corewifi', 'corewifi_compat.dylib'),
+    'windowserver_filter_shim': target('windowserver-filter', 'windowserver_filter.dylib'),
+    'corespotlight_compat_shim': target('corespotlight', 'corespotlight_compat.dylib'),
+    'codeid_carrier': codeid,
+    'appstore_slice_guard': target('slice-guard', 'hao-slice-guard', folder=True),
+    'fl': target('fl', 'fl'),
+    'ripatch': target('ripatch', 'ripatch'),
+    'oclp_source': oclp_source,
+    'hd4000_planes': target('hd4000-planes', 'libhd4000-planes.dylib', folder=True),
+    'libhelloblur': target('helloblur', 'libhelloblur.dylib'),
+    'metalold_selectors': target('metalold-selectors', 'libmetalold-selectors.dylib', folder=True),
+    'metal_framebuffer': target('metal-framebuffer', 'libmetal-framebuffer.dylib', folder=True),
+    'metal_argbuf': target('argbuf', 'iCBE.dylib', 'libargbuf.dylib'),
+    'llvm_disasm': target('llvm-disasm', 'libhao-x86-disasm.dylib'),
+    'shared_cache_builder': target('cache-builder', 'cache-builder.tar.gz'),
+    'swift_metadata_catalog': target('cache-builder', 'swift-catalog.bin'),
+    'metal_compiler_compat': live_text('compiler-service'),
+    'live_text_framework': live_text('framework'),
+    'metal27_installed': metal27,
+    'installer_boot': installer_boot,
+    'netboot_booter': target('netboot-booter', 'snponly.efi'),
+    'netboot_booter_source': target('netboot-booter-source', 'ipxe-v2.0.0-source.tar'),
+    'ssdinstall': target('ssdinstall', 'ssdinstall'),
+    'ssdpush_agent_x86_64': target('ssdpush-agent', 'ssdpush-agent-macos-x86_64'),
+    'rec_btpower': target('btpower', 'btpower'),
+    'rec_wifijoin': target('wifijoin', 'wifijoin.dylib'),
+    'rec_brightkeys': target('brightkeys', 'brightkeys'),
+    'rec_lcwrap': target('language-list', 'lcwrap'),
+    'rec_lcfast': target('language-list', 'lcfast.dylib'),
+    'rec_bootguard': target('bootguard', 'bootguard'),
+    'rec_install_assistant': target('install-assistant', 'InstallAssistant'),
+    'metal_llvm': metal_llvm,
+    'kernel_repair_binding': kernel_binding,
+    'intel_commpage_abi': intel_commpage,
+}
+
+
+def lock_of(row):
+    for lock in LOCKS:
+        if (TOP/lock/row).is_file():
+            return str(TOP/lock)
+    sys.exit('asset-build: no row %s in %s' % (row, ', '.join(LOCKS)))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('row')
+    p.add_argument('out', type=Path, nargs='?')
+    p.add_argument('--hao-runtime', type=Path)
+    p.add_argument('--oclp-upstream', help='oclp_source: an OCLP clone or URL instead of the submodule')
+    p.add_argument('--live-text-inputs', type=Path, help='metal_compiler_compat, live_text_framework: the folder `src/metal/live-text/live-text inputs` made')
+    p.add_argument('--rosetta-cache', type=Path, help='metal27_installed, intel_commpage_abi: System/Library/dyld of the 26B131 Rosetta cryptex (row ipsw_27_0)')
+    p.add_argument('--with', dest='with_', action='append', metavar='KEY=PATH',
+                   help="a release/build/build target's need (release/build/build --list): installer_boot's clang and lld-link, intel_commpage_abi's kdk")
+    args = p.parse_args(argv)
+    if args.row == 'list':
+        print('\n'.join(ASSETS))
+        return 0
+    if args.row not in ASSETS or args.out is None:
+        p.error('ROW is one of: %s; OUT is required' % ', '.join(ASSETS))
+    out = args.out.resolve()
+    if out.exists():
+        p.error('%s exists' % out)
+    lock = lock_of(args.row)
+    L = runpy.run_path(str(TOP/'release/lock.py'))
+    want, path = L['rows'](lock)[args.row]
+    with tempfile.TemporaryDirectory(prefix='asset-build-') as tmp:
+        built = ASSETS[args.row](tmp, out, args)
+        if built != out:
+            out.mkdir(parents=True)
+            shutil.copyfile(built, out/os.path.basename(path))
+            built = out/os.path.basename(path)
+    entry = json.load(open(TOP/'release/release-classes.json'))['rows'].get(args.row) or {}
+    if entry.get('made_on_mac_files'):
+        # The row's hash also covers files a user's Mac makes from Apple's (not built here): compare the published
+        # files with the row's copies when the store has them; otherwise the release asset is the comparison.
+        names = entry['include']
+        mine = {n: L['sha256'](str(built/n)) for n in names}
+        for n in names:
+            print('%s %s/%s' % (mine[n], args.row, n))
+        path = str(TOP/path)
+        if not os.path.isdir(path):
+            print('asset-build: %s: built, not compared (made-on-Mac files and no store copy here); compare the release '
+                  'asset' % args.row, file=sys.stderr)
+            return NOT_COMPARED
+        bad = [n for n in names if L['sha256'](os.path.join(path, n)) != mine[n]]
+        for n in bad:
+            print('asset-build: %s/%s differs from the row\'s copy' % (args.row, n), file=sys.stderr)
+        return 1 if bad else 0
+    got = L['row_hash'](lock, args.row, str(built))
+    print('%s %s' % (got, args.row))
+    if got != want:
+        print('asset-build: %s is %s, the row says %s' % (args.row, got, want), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

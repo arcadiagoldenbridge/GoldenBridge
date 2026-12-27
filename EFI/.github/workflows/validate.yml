@@ -1,0 +1,74 @@
+name: CI - Validation
+
+# Runs BridgePatcher's --validate mode on bridgepatcher/BridgePatcher (forks use
+# validate-external.yml). The steps live in .github/actions/validate so both files run the
+# same thing. Failures are reported in issues by validate-report.yml.
+#
+# Differences to the upstream workflow this is based on:
+#   - Runs on pull requests too. They run on `pull_request` with a read-only token and no
+#     secrets, because they execute the PR's code. This workflow never gets write access;
+#     validate-report.yml (workflow_run, trusted, from the default branch) reads the
+#     result artifact as data and opens or updates the issue.
+#   - Opens an issue when validation fails (see validate-report.yml), upstream only fails
+#     the run.
+#   - GitHub-hosted runners instead of a self-hosted one. A self-hosted runner keeps state
+#     between jobs, so one malicious run could leave something behind for the next build.
+#   - Validated on arm64 and Intel (the same macOS version build-release.yml uses for its
+#     two runners), since the committed venv and ocvalidate are universal.
+#   - Read-only token, no secrets, no stored git credentials, a job timeout and the
+#     committed venv instead of installing packages during the run (see the action).
+#   - Actions pinned to full commit SHAs, so a moved tag can't change what runs here.
+#
+# Pushes only run on main: every other branch is covered by its pull request (or a manual
+# run), which avoids running the same commit twice.
+
+on:
+  # No `paths` filter for PRs: with one, a PR that doesn't touch the patcher gets no check
+  # at all, and a required check would wait forever.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "licenses/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+# A newer push to the same PR or branch makes an older run pointless. Release runs are
+# never cancelled.
+concurrency:
+  group: validate-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.arch }})
+    if: github.repository_owner == 'bridgepatcher'
+    # Keep both labels on the same macOS version as build-release.yml.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - name: Checkout BridgePatcher
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate
+        uses: ./.github/actions/validate
+        with:
+          arch: ${{ matrix.arch }}

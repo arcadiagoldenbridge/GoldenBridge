@@ -1,0 +1,113 @@
+{
+  "schema": 3,
+  "id": "metalold-selectors",
+  "version": 1,
+  "summary": "Adds the Metal selectors that newer macOS frameworks send but OCLP's legacy Metal",
+  "status": "tested",
+  "pack": "intel-hd4000",
+  "stage": "oclp-hook",
+  "order_group": "image",
+  "order_rank": 200,
+  "tests": [
+    {
+      "kind": "bytes",
+      "path": "System/Library/Extensions/AppleIntelHD4000GraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelHD4000GraphicsMTLDriver",
+      "detail": "target bytes/structure match declared edit ops"
+    },
+    {
+      "kind": "inventory",
+      "detail": "verified input row metalold_selectors present"
+    }
+  ],
+  "effects": [
+    "delta:system"
+  ],
+  "states": [
+    "system-edit"
+  ],
+  "provides": [
+    "patch:metalold-selectors"
+  ],
+  "requires": {
+    "os": "any",
+    "donor": "any",
+    "cpu": "any",
+    "gpu": [
+      "intel-ivb"
+    ],
+    "firmware": "any"
+  },
+  "inputs": [
+    "metalold_selectors"
+  ],
+  "install": [
+    {
+      "to": "usr/lib/libmetalold-selectors.dylib",
+      "from": "artifact:metalold_selectors/libmetalold-selectors.dylib",
+      "origin": {
+        "kind": "hao",
+        "row": "metalold_selectors",
+        "note": "new file: Metal selector shim built by release/build/build metalold-selectors, ad hoc signed"
+      },
+      "mode": "0755",
+      "owner": "root:wheel",
+      "flags": [
+        "restricted"
+      ]
+    }
+  ],
+  "edit": [
+    {
+      "path": "System/Library/Extensions/AppleIntelHD4000GraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelHD4000GraphicsMTLDriver",
+      "arch": "x86_64",
+      "origin": {
+        "kind": "oclp",
+        "name": "AppleIntelHD4000GraphicsMTLDriver",
+        "note": "OCLP's HD 4000 Metal driver (PatcherSupportPkg 2.0.5, hardware overlay)"
+      },
+      "ops": [
+        {
+          "id": "weak-load-metalold-selectors",
+          "op": "macho.add-dylib",
+          "args": {
+            "path": "/usr/lib/libmetalold-selectors.dylib",
+            "weak": true,
+            "timestamp": 2,
+            "current_version": 0,
+            "compat_version": 0
+          },
+          "reason": "the driver loads the Metal selector shim, so frameworks that send newer Metal selectors get an answer instead of an unrecognized-selector crash; weak, so the driver still loads without the library"
+        }
+      ],
+      "sign": {
+        "mode": "adhoc",
+        "identifier": "AppleIntelHD4000GraphicsMTLDriver"
+      },
+      "holds": "ours",
+      "install": {
+        "mode": "0755",
+        "owner": "root:wheel",
+        "flags": [
+          "restricted"
+        ]
+      }
+    }
+  ],
+  "proven_on": [
+    {
+      "model": "MacBookPro9,2",
+      "os": "26B131",
+      "donor": "25G342",
+      "digest": "4c85092ce879262d66f5957dbfe58d0deacf7687cc199335720cd8d4517735b4",
+      "output": "255c357afdc5eb401b2ce8cc869151e86853abb7dc03bfbf88a40bd4a092205a",
+      "evidence": "laptop 2026-11-18, v0.0.1 candidate C3 (26B131) with r10's dylib 36faea40"
+    },
+    {
+      "model": "MacBookPro9,2",
+      "os": "26B131",
+      "donor": "25G342",
+      "digest": "207c045dfe4db386da3faf3fbca53b1ee3364778eab22e4d3ee58fe44fe7a561",
+      "evidence": "laptop1 2026-12-13, image e85fd2f (go-rewrite d97792b7 dev, 26B131) with later live changes persisted: row metalold_selectors 87701026 (libmetalold-selectors.dylib ba163559) written into the system volume, reboot at 07:14: the async waits of _MTLCommandBuffer, MTLIOAccelCommandBuffer and MTLIGAccelCommandBuffer (6) are the shim's; Weather's precipitation map card, which awaits completed(), loads and draws its colours"
+    }
+  ]
+}

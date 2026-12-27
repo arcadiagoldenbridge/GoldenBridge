@@ -1,0 +1,530 @@
+#!/bin/zsh --no-rcs
+# ------------------------------------------------------
+# Script de préinstallation de GoldenBridge
+# ------------------------------------------------------
+# Supprimer les anciens fichiers, préparer les répertoires
+# et vérifier l’authenticité du paquet.
+# ------------------------------------------------------
+
+
+# MARK: Paramètres PackageKit
+# ---------------------------
+
+pathToScript=$0          # ex. /tmp/PKInstallSandbox.*/Scripts/*/preinstall
+pathToPackage=$1         # ex. ~/Downloads/Installer.pkg
+pathToTargetLocation=$2  # ex. '/', '/Applications', etc (dépend de l’argument '--install-location' de pkgbuild)
+pathToTargetVolume=$3    # ex. '/', '/Volumes/MyVolume', etc
+pathToStartupDisk=$4     # ex. '/'
+
+
+# MARK: Variables
+# ---------------------------
+
+filesToRemove=(
+    "Applications/GoldenBridge.app"
+    "Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app"
+    "Library/PrivilegedHelperTools/com.goldenbridge.privileged-helper"
+    "Library/LaunchAgents/com.goldenbridge.goldenbridge.update-check.plist"
+)
+# Chemins d’installations legacy (noms précédents et projet amont), conservés pour les détecter et les nettoyer
+legacyFilesToRemove=(
+    "Applications/GatePatcher.app"
+    "Applications/BridgePatcher.app"
+    "Library/Application Support/gabriel-vienne/GatePatcher/GatePatcher.app"
+    "Library/Application Support/gabriel-vienne/BridgePatcher/BridgePatcher.app"
+    "Library/PrivilegedHelperTools/io.github.goldenbridge.privileged-helper"
+    "Library/PrivilegedHelperTools/io.github.bridgepatcher.privileged-helper"
+    "Library/LaunchAgents/com.bridgepatcher.bridgepatcher.update-check.plist"
+    "Library/LaunchAgents/com.albert-mueller.opencore-legacy-patcher.update-check.plist"
+    "Library/Application Support/Dortania/Update.plist"
+    "Library/Application Support/Dortania/OpenCore-Patcher-T2.app"
+    "Library/PrivilegedHelperTools/com.albert-mueller.opencore-legacy-patcher.privileged-helper"
+    "Library/PrivilegedHelperTools/com.albert-mueller.opencore-patcher-t2.privileged-helper"
+    "Applications/OpenCore-Patcher-T2.app"
+    "Library/Application Support/gabriel-vienne/GatePatcher/OpenCore-Patcher-T2.app"
+)
+
+
+# MARK: Fonctions
+# ---------------------------
+
+function _removeFile() {
+    local file=$1
+
+    if [[ ! -e $file ]]; then
+        # Vérifier si le fichier est un lien symbolique
+        if [[ -L $file ]]; then
+            echo "Suppression du lien symbolique : $file"
+            /bin/rm -f $file
+        fi
+        return
+    fi
+
+    echo "Suppression du fichier : $file"
+
+    # Vérifier si le fichier est un répertoire
+    if [[ -d $file ]]; then
+        /bin/rm -rf $file
+    else
+        /bin/rm -f $file
+    fi
+}
+
+function _createParentDirectory() {
+    local file=$1
+
+    local parentDirectory="$(/usr/bin/dirname $file)"
+
+    # Vérifier si le répertoire parent existe
+    if [[ ! -d $parentDirectory ]]; then
+        echo "Création du répertoire parent : $parentDirectory"
+        /bin/mkdir -p $parentDirectory
+    fi
+}
+
+function _cleanLegacyHelper() {
+    local legacyHelper="$pathToTargetVolume/Library/PrivilegedHelperTools/com.albert-mueller.opencore-legacy-patcher.privileged-helper"
+    local dortaniaApp="$pathToTargetVolume/Library/Application Support/Dortania/OpenCore-Patcher.app"
+    local oldPht="$pathToTargetVolume/Library/PrivilegedHelperTools/io.github.bridgepatcher.privileged-helper"
+    local oldGoldenPht="$pathToTargetVolume/Library/PrivilegedHelperTools/io.github.goldenbridge.privileged-helper"
+
+    if [[ ! -e $legacyHelper ]]; then
+        return
+    fi
+
+    # Supprimer l’ancien outil auxiliaire de préversion (legacy)
+    if [[ -e $oldPht ]]; then
+        _removeFile "$oldPht"
+    fi
+    if [[ -e $oldGoldenPht ]]; then
+        _removeFile "$oldGoldenPht"
+    fi
+
+    if [[ -e $dortaniaApp ]]; then
+        echo "On laisse l’outil auxiliaire legacy en place : une installation legacy du patcher amont est détectée"
+        return
+    fi
+
+    echo "Suppression de l’outil auxiliaire legacy : $legacyHelper"
+    _removeFile "$legacyHelper"
+}
+
+function _cleanLegacyInstallLocation() {
+    for file in $legacyFilesToRemove; do
+        _removeFile "$pathToTargetVolume/$file"
+    done
+
+    # rmdir refuse les répertoires non vides : une installation legacy du patcher amont reste donc intacte
+    /bin/rmdir "$pathToTargetVolume/Library/Application Support/Dortania" 2>/dev/null
+    return 0
+}
+
+function _migrateLegacyInstallDirectory() {
+    # Ancien répertoire d’installation (legacy), avant le renommage en GoldenBridge
+    local legacyDirectory="$pathToTargetVolume/Library/Application Support/gabriel-vienne/GatePatcher"
+
+    if [[ -L $legacyDirectory || ! -d $legacyDirectory ]]; then
+        return 0
+    fi
+
+    local bundle moving=0
+    for bundle in "$legacyDirectory/GoldenBridge.app" "$legacyDirectory/GatePatcher.app" "$legacyDirectory/BridgePatcher.app" "$legacyDirectory/OpenCore-Patcher-T2.app"; do
+        if [[ -d $bundle && ! -L $bundle ]]; then
+            moving=1
+        fi
+        _removeFile "$bundle"
+    done
+
+    if (( moving )); then
+        echo "Déplacement de l’application vers /Library/Application Support/gabriel-vienne/GoldenBridge"
+        return 0
+    fi
+
+    # rmdir refuse les répertoires non vides : le reste du contenu n’est pas touché
+    /bin/rmdir "$legacyDirectory" 2>/dev/null && echo "Suppression de l’ancien répertoire d’installation : $legacyDirectory"
+    return 0
+}
+
+function _main() {
+    _cleanLegacyHelper
+    _cleanLegacyInstallLocation
+    _migrateLegacyInstallDirectory
+    for file in $filesToRemove; do
+        _removeFile $pathToTargetVolume/$file
+        _createParentDirectory $pathToTargetVolume/$file
+    done
+}
+
+function _consoleUser() {
+    local consoleUser=$(/usr/bin/stat -f%Su /dev/console)
+    if [[ -z $consoleUser || $consoleUser == root || $consoleUser == loginwindow ]]; then
+        return 1
+    fi
+    echo $consoleUser
+}
+
+function _runAsConsoleUser() {
+    local consoleUser=$1
+    shift
+    /bin/launchctl asuser $(/usr/bin/id -u $consoleUser) /usr/bin/sudo -u $consoleUser "$@"
+}
+
+function _signInToNetwork() {
+    # 'installer' en ligne de commande (mise à jour de l’application, MDM) : personne à connecter
+    if [[ -n $COMMAND_LINE_INSTALL ]]; then
+        return 1
+    fi
+
+    local consoleUser
+    if ! consoleUser=$(_consoleUser); then
+        echo "Aucun utilisateur connecté pour se connecter au réseau"
+        return 1
+    fi
+
+    local answer opened=0
+    while true; do
+        answer=$(_runAsConsoleUser $consoleUser /usr/bin/osascript - "$opened" 2>/dev/null <<'APPLESCRIPT'
+on run argv
+    set msg to "Le programme d’installation n’a pas encore pu vérifier ce paquet GoldenBridge : le réseau a répondu par sa propre page au lieu des sommes de contrôle publiées. Cela signifie généralement que vous devez d’abord vous connecter au Wi-Fi, par exemple dans un hôtel ou un bureau." & return & return & "Cliquez sur Ouvrir la page de connexion et connectez-vous dans la fenêtre de navigateur qui s’ouvre. Revenez ensuite ici et cliquez sur Vérifier à nouveau : l’installation reprendra."
+    set defaultButton to "Ouvrir la page de connexion"
+    if (item 1 of argv) is "1" then set defaultButton to "Vérifier à nouveau"
+    try
+        set r to display dialog msg with title "Connexion au réseau" buttons {"Ignorer la vérification", "Ouvrir la page de connexion", "Vérifier à nouveau"} default button defaultButton cancel button "Ignorer la vérification" with icon caution giving up after 600
+        if gave up of r then return "skip"
+        return button returned of r
+    on error
+        return "skip"
+    end try
+end run
+APPLESCRIPT
+)
+        case $answer in
+            "Ouvrir la page de connexion")
+                # HTTP en clair volontairement : une page de connexion ne peut intercepter
+                # qu’une requête non chiffrée. Ouverte dans le navigateur de l’utilisateur,
+                # en tant qu’utilisateur, jamais en tant que root.
+                echo "Ouverture de la page de connexion du réseau"
+                _runAsConsoleUser $consoleUser /usr/bin/open "http://captive.apple.com/hotspot-detect.html"
+                opened=1
+                ;;
+            "Vérifier à nouveau")
+                echo "Nouvelle vérification des sommes de contrôle publiées"
+                return 0
+                ;;
+            *)
+                echo "Connexion au réseau ignorée"
+                return 1
+                ;;
+        esac
+    done
+}
+
+function _internetState() {
+    # La page de vérification de réseau captif d’Apple répond "Success" sur une connexion
+    # fonctionnelle, une page de connexion Wi-Fi répond par sa propre page, et rien ne répond hors ligne.
+    local page
+    if ! page=$(/usr/bin/curl --silent --location --max-time 10 --user-agent "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15/GoldenBridge/5.0.0" "http://captive.apple.com/hotspot-detect.html" 2>/dev/null); then
+        echo "offline"
+    elif print -r -- "$page" | /usr/bin/grep -qi "<TITLE>Success</TITLE>"; then
+        echo "online"
+    else
+        echo "captive"
+    fi
+}
+
+function _networkHelp() {
+    # Port Wi-Fi et son interface (en0, en1, ...) : "Wi-Fi", ou "AirPort" sur les anciennes versions de macOS
+    local ports wifiDevice hasEthernet=0 help
+    ports=$(/usr/sbin/networksetup -listallhardwareports 2>/dev/null)
+    wifiDevice=$(print -r -- "$ports" | /usr/bin/awk '/^Hardware Port: (Wi-Fi|AirPort)$/ { getline; print $2; exit }')
+    # Ethernet intégré, adaptateurs Thunderbolt ou USB Ethernet (« ... LAN »), et non le pont Thunderbolt
+    if print -r -- "$ports" | /usr/bin/grep '^Hardware Port: ' | /usr/bin/grep -v 'Bridge' | /usr/bin/grep -qE 'Ethernet|LAN'; then
+        hasEthernet=1
+    fi
+
+    if [[ -n $wifiDevice ]]; then
+        if /usr/sbin/networksetup -getairportpower "$wifiDevice" 2>/dev/null | /usr/bin/grep -q ': Off$'; then
+            help="Le Wi-Fi est désactivé. Cliquez sur l’icône Wi-Fi dans la barre des menus, activez le Wi-Fi et choisissez votre réseau."
+        else
+            help="Connectez ce Mac au Wi-Fi : cliquez sur l’icône Wi-Fi dans la barre des menus et choisissez votre réseau."
+        fi
+        if (( hasEthernet )); then
+            help+=" Ou connectez un câble Ethernet de votre routeur à ce Mac."
+        fi
+    elif (( hasEthernet )); then
+        help="Ce Mac ne dispose pas d’un Wi-Fi utilisable actuellement (sur certains anciens Macs, le Wi-Fi ne fonctionne qu’après les correctifs racine de GoldenBridge). Connectez un câble Ethernet de votre routeur à ce Mac."
+    else
+        help="Ce Mac ne dispose ni de Wi-Fi ni d’Ethernet utilisable actuellement. Connectez un adaptateur Ethernet USB ou Thunderbolt, ou partagez la connexion Internet d’un iPhone via USB (Partage de connexion)."
+    fi
+    print -r -- "$help"
+}
+
+function _connectToInternet() {
+    # 'installer' en ligne de commande (mise à jour de l’application, MDM) : personne à interroger
+    if [[ -n $COMMAND_LINE_INSTALL ]]; then
+        return 1
+    fi
+
+    local consoleUser
+    if ! consoleUser=$(_consoleUser); then
+        echo "Aucun utilisateur connecté pour aider à établir la connexion Internet"
+        return 1
+    fi
+
+    local help=$(_networkHelp)
+    echo "Aucune connexion Internet. $help"
+
+    local answer
+    answer=$(_runAsConsoleUser $consoleUser /usr/bin/osascript - "$help" "$1" 2>/dev/null <<'APPLESCRIPT'
+on run argv
+    set intro to "Le programme d’installation a besoin d’une connexion Internet pour vérifier l’authenticité de ce paquet GoldenBridge : il le compare avec les sommes de contrôle publiées pour la version 5.0.0."
+    if (item 2 of argv) is "again" then set intro to "Toujours aucune connexion Internet. " & intro
+    set msg to intro & return & return & (item 1 of argv) & return & return & "Cliquez ensuite sur Vérifier à nouveau, et l’installation reprendra." & return & return & "Installer quand même ignore la vérification. Le paquet pourrait alors contenir un logiciel malveillant sans que personne ne s’en aperçoive : ne le faites que si vous l’avez compilé vous-même ou téléchargé depuis github.com/organisation-arcadia/GoldenBridge."
+    try
+        set r to display dialog msg with title "Aucune connexion Internet" buttons {"Annuler l’installation", "Installer quand même", "Vérifier à nouveau"} default button "Vérifier à nouveau" cancel button "Annuler l’installation" with icon caution giving up after 600
+        if gave up of r then return "cancel"
+        return button returned of r
+    on error
+        return "cancel"
+    end try
+end run
+APPLESCRIPT
+)
+    case $answer in
+        "Vérifier à nouveau")
+            echo "Nouvelle vérification des sommes de contrôle publiées"
+            return 0
+            ;;
+        "Installer quand même")
+            echo "L’utilisateur a choisi d’installer sans vérifier le paquet (aucune connexion Internet)"
+            return 2
+            ;;
+        *)
+            echo "Installation annulée (aucune connexion Internet)"
+            return 3
+            ;;
+    esac
+}
+
+function _confirmUnverifiedPackage() {
+    local title=$1 headline=$2 reason=$3 advice=$4 packageHash=$5
+    echo "AVERTISSEMENT : ce paquet n’est pas vérifié. $headline $reason"
+
+    # 'installer' en ligne de commande (mise à jour de l’application, MDM) : personne à interroger
+    if [[ -n $COMMAND_LINE_INSTALL ]]; then
+        echo "Installation en ligne de commande, poursuite sans demande de confirmation"
+        return 0
+    fi
+
+    local consoleUser
+    if ! consoleUser=$(_consoleUser); then
+        echo "Aucun utilisateur connecté pour confirmer l’installation d’un paquet non vérifié, annulation"
+        return 1
+    fi
+
+    local answer
+    answer=$(_runAsConsoleUser $consoleUser /usr/bin/osascript - "$title" "$headline" "$reason" "$advice" "${packageHash:-unknown}" 2>/dev/null <<'APPLESCRIPT'
+on run argv
+    set msg to (item 2 of argv) & return & return & (item 3 of argv) & return & return & (item 4 of argv) & return & return & "SHA256 : " & (item 5 of argv)
+    try
+        set r to display dialog msg with title (item 1 of argv) buttons {"Annuler l’installation", "Installer quand même"} default button "Annuler l’installation" cancel button "Annuler l’installation" with icon caution giving up after 600
+        if gave up of r then return "cancel"
+        return button returned of r
+    on error
+        return "cancel"
+    end try
+end run
+APPLESCRIPT
+)
+    if [[ $answer == "Installer quand même" ]]; then
+        echo "L’utilisateur a choisi d’installer le paquet non vérifié"
+        return 0
+    fi
+    echo "Installation du paquet non vérifié annulée"
+    return 1
+}
+
+function _verifyPackage() {
+    local -a checksumUrls=(
+        "https://github.com/organisation-arcadia/GoldenBridge/releases/download/5.0.0/SHA256SUMS"
+    )
+    local packageHash=""
+    if [[ -f $pathToPackage ]]; then
+        packageHash=$(/usr/bin/shasum -a 256 "$pathToPackage" | /usr/bin/awk '{print $1}')
+        echo "SHA256 du paquet : $packageHash"
+    else
+        echo "Fichier du paquet introuvable ($pathToPackage), impossible de calculer sa somme de contrôle"
+    fi
+
+    local url list reached unrecognized connectArg=""
+    while true; do
+        reached=0 unrecognized=0
+        for url in $checksumUrls; do
+            list=$(/usr/bin/curl --fail --silent --location --max-time 20 --retry 1 --retry-delay 2 --user-agent "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15/GoldenBridge/5.0.0" "$url" 2>/dev/null) || continue
+            # Un portail captif ou un proxy de filtrage répond par sa propre page avec un code HTTP 200.
+            # Ce n’est pas un fichier de sommes de contrôle : on compte cela comme un échec de
+            # téléchargement, et non comme une différence, afin d’éviter un faux avertissement
+            # d’altération pour un paquet authentique.
+            if ! print -r -- "$list" | /usr/bin/grep -qE '^[0-9a-fA-F]{64}[[:space:]]+[*]?[^[:space:]]'; then
+                echo "Réponse de $url ignorée : aucune somme de contrôle SHA256 trouvée (portail captif ou proxy de filtrage ?)"
+                unrecognized=1
+                continue
+            fi
+            reached=1
+            if [[ -n $packageHash ]] && print -r -- "$list" | /usr/bin/grep -qiE -- "^${packageHash}[[:space:]]"; then
+                echo "Vérifié : la somme de contrôle correspond à $url"
+                return 0
+            fi
+        done
+
+        # Aucune réponse : distinguer l’absence de connexion, une page de connexion Wi-Fi
+        # et une version dont les sommes de contrôle ne sont pas publiées. Hors ligne, aider l’utilisateur à se connecter.
+        if (( ! reached && ! unrecognized )) && [[ -n $packageHash ]]; then
+            case $(_internetState) in
+                offline)
+                    _connectToInternet $connectArg
+                    case $? in
+                        0) connectArg=again; continue ;;
+                        2) return 0 ;;
+                        3) return 1 ;;
+                    esac
+                    ;;
+                captive)
+                    _signInToNetwork && continue
+                    ;;
+            esac
+            break
+        fi
+
+        # Uniquement des pages au lieu de sommes de contrôle, comme avec une page de connexion Wi-Fi :
+        # laisser l’utilisateur se connecter et revérifier, plutôt que d’avertir et de recommencer.
+        if (( ! unrecognized || reached )) || [[ -z $packageHash ]]; then
+            break
+        fi
+        _signInToNetwork || break
+    done
+
+    local reason
+    if [[ -z $packageHash ]]; then
+        reason="Le programme d’installation n’a pas pu calculer la somme de contrôle de ce paquet."
+    elif (( reached )); then
+        reason="Sa somme de contrôle SHA256 ne correspond à aucune somme publiée pour la version 5.0.0."
+    elif (( unrecognized )); then
+        reason="Les sommes de contrôle publiées pour la version 5.0.0 n’ont pas pu être téléchargées : le réseau a répondu par sa propre page à la place (page de connexion Wi-Fi ou filtre). Connectez-vous au réseau ou utilisez un autre réseau, puis relancez le programme d’installation."
+    else
+        reason="Les sommes de contrôle publiées pour la version 5.0.0 n’ont pas pu être téléchargées (aucune connexion Internet, ou cette version n’a jamais été publiée)."
+    fi
+    _confirmUnverifiedPackage "Version de GoldenBridge non vérifiée" \
+        "Cette version de GoldenBridge 5.0.0 n’a pas été vérifiée et pourrait contenir un logiciel malveillant." \
+        "$reason" \
+        "Les versions officielles sont publiées uniquement sur github.com/organisation-arcadia/GoldenBridge. Ne continuez que si vous avez compilé ce paquet vous-même ou si vous faites entièrement confiance à sa provenance." \
+        "$packageHash"
+}
+
+function _checkNewerVersion() {
+    local -a releaseRepos=(
+        "https://github.com/organisation-arcadia/GoldenBridge"
+    )
+
+    # 'installer' en ligne de commande (mise à jour de l’application, MDM) : personne à interroger,
+    # et la mise à jour de l’application choisit elle-même la version la plus récente
+    if [[ -n $COMMAND_LINE_INSTALL ]]; then
+        return 0
+    fi
+
+    local consoleUser
+    if ! consoleUser=$(_consoleUser); then
+        echo "Aucun utilisateur connecté à qui recommander une version plus récente, vérification ignorée"
+        return 0
+    fi
+
+    local repo releasesFile found newestVersion="" newestRepo=""
+    for repo in $releaseRepos; do
+        releasesFile=$(/usr/bin/mktemp) || return 0
+        if /usr/bin/curl --fail --silent --location --proto '=https' --max-time 20 --user-agent "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15/GoldenBridge/5.0.0" --header "Accept: application/vnd.github+json" --output "$releasesFile" "https://api.github.com/repos/${repo#https://github.com/}/releases?per_page=100" 2>/dev/null; then
+            # Analysé avec JavaScript for Automation (JSON.parse), jamais exécuté : affiche la
+            # version stable la plus élevée et plus récente que la version donnée, ou rien.
+            found=$(/usr/bin/osascript -l JavaScript - "$releasesFile" "${newestVersion:-5.0.0}" "GoldenBridge.pkg" 2>/dev/null <<'JAVASCRIPT'
+ObjC.import("Foundation");
+function compareVersions(a, b) {
+    var x = a.split("."), y = b.split(".");
+    for (var i = 0; i < Math.max(x.length, y.length); i++) {
+        var d = Number(x[i] || 0) - Number(y[i] || 0);
+        if (d !== 0) return d;
+    }
+    return 0;
+}
+function run(argv) {
+    var text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+    if (text.isNil()) return "";
+    var releases;
+    try { releases = JSON.parse(text.js); } catch (e) { return ""; }
+    if (!Array.isArray(releases)) return "";
+    var numeric = /^[0-9]+([.][0-9]+)*$/, newest = argv[1], found = "";
+    releases.forEach(function (r) {
+        if (!r || r.draft || r.prerelease || typeof r.tag_name !== "string" || !numeric.test(r.tag_name)) return;
+        if (!Array.isArray(r.assets) || !r.assets.some(function (a) { return a && a.name === argv[2]; })) return;
+        if (compareVersions(r.tag_name, newest) > 0) { newest = r.tag_name; found = r.tag_name; }
+    });
+    return found;
+}
+JAVASCRIPT
+)
+            # Seul un numéro de version simple peut se retrouver dans l’URL ouverte
+            if [[ $found =~ '^[0-9]+([.][0-9]+)*$' ]]; then
+                newestVersion=$found newestRepo=$repo
+            fi
+        else
+            echo "Impossible de chercher une version plus récente dans $repo, dépôt ignoré"
+        fi
+        /bin/rm -f "$releasesFile"
+    done
+
+    if [[ -z $newestVersion ]]; then
+        echo "Aucune version plus récente que 5.0.0 trouvée"
+        return 0
+    fi
+
+    local releasePage="${newestRepo}/releases/tag/${newestVersion}"
+    echo "Version plus récente disponible : $newestVersion ($releasePage)"
+
+    local answer
+    answer=$(_runAsConsoleUser $consoleUser /usr/bin/osascript - "$newestVersion" 2>/dev/null <<'APPLESCRIPT'
+on run argv
+    set msg to "Ce paquet installe GoldenBridge 5.0.0, mais une version plus récente est disponible : " & (item 1 of argv) & "." & return & return & "Nous recommandons d’installer plutôt la version plus récente : elle a peut-être corrigé les derniers bogues et failles de sécurité. Cliquez sur Télécharger la version plus récente pour ouvrir sa page de version, puis téléchargez et ouvrez " & "GoldenBridge.pkg" & " depuis cette page. Cette installation s’arrête." & return & return & "Installer quand même installe cette version plus ancienne."
+    try
+        set r to display dialog msg with title "Une version plus récente de GoldenBridge est disponible" buttons {"Annuler l’installation", "Installer quand même", "Télécharger la version plus récente"} default button "Télécharger la version plus récente" cancel button "Annuler l’installation" with icon caution giving up after 600
+        if gave up of r then return "cancel"
+        return button returned of r
+    on error
+        return "cancel"
+    end try
+end run
+APPLESCRIPT
+)
+    case $answer in
+        "Installer quand même")
+            echo "L’utilisateur a choisi d’installer la version 5.0.0 au lieu de la version plus récente $newestVersion"
+            return 0
+            ;;
+        "Télécharger la version plus récente")
+            # Ouverte dans le navigateur de l’utilisateur, en tant qu’utilisateur, jamais en tant que root
+            echo "Ouverture de $releasePage, installation annulée"
+            _runAsConsoleUser $consoleUser /usr/bin/open "$releasePage"
+            return 1
+            ;;
+        *)
+            echo "Installation annulée (version plus récente $newestVersion disponible)"
+            return 1
+            ;;
+    esac
+}
+
+
+# MARK: Main
+# ---------------------------
+
+echo "Démarrage du script de préinstallation..."
+_verifyPackage || exit 1
+_checkNewerVersion || exit 1
+_main

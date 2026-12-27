@@ -1,0 +1,197 @@
+#!/bin/zsh --no-rcs
+# ------------------------------------------------------
+# Script de postinstallation des ressources AutoPkg
+# ------------------------------------------------------
+# Définir le bit UID, créer un alias, lancer le patchage
+# et redémarrer.
+# ------------------------------------------------------
+
+
+# MARK: Paramètres PackageKit
+# ---------------------------
+
+pathToScript=$0          # ex. /tmp/PKInstallSandbox.*/Scripts/*/preinstall
+pathToPackage=$1         # ex. ~/Downloads/Installer.pkg
+pathToTargetLocation=$2  # ex. '/', '/Applications', etc (dépend de l’argument '--install-location' de pkgbuild)
+pathToTargetVolume=$3    # ex. '/', '/Volumes/MyVolume', etc
+pathToStartupDisk=$4     # ex. '/'
+
+
+# MARK: Variables
+# ---------------------------
+
+helperPath="Library/PrivilegedHelperTools/com.goldenbridge.privileged-helper"
+mainAppPath="Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app"
+shimAppPath="Applications/GoldenBridge.app"
+executablePath="Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app/Contents/MacOS/GoldenBridge"
+
+
+# MARK: Fonctions
+# ---------------------------
+
+function _setSUIDBit() {
+    local binaryPath=$1
+
+    echo "Définition du bit SUID sur : $binaryPath"
+
+    # Vérifier si le chemin est un répertoire
+    if [[ -d $binaryPath ]]; then
+        /bin/chmod -R 4755 $binaryPath
+    else
+        /bin/chmod 4755 $binaryPath
+    fi
+}
+
+function _createAlias() {
+    local mainPath=$1
+    local aliasPath=$2
+
+    # Vérifier si le chemin de l’alias existe
+    if [[ -e $aliasPath ]]; then
+        # Vérifier si l’alias est un lien symbolique
+        if [[ -L $aliasPath ]]; then
+            echo "Suppression de l’ancien lien symbolique : $aliasPath"
+            /bin/rm -f $aliasPath
+        else
+            echo "Suppression de l’ancien fichier : $aliasPath"
+            /bin/rm -rf $aliasPath
+        fi
+    fi
+
+    # Créer le lien symbolique
+    echo "Création du lien symbolique : $aliasPath"
+    /bin/ln -s $mainPath $aliasPath
+}
+
+function _prewarmGatekeeper() {
+    local appPath=$1
+
+    # Vérifier si /usr/bin/gktool existe
+    if [[ ! -e /usr/bin/gktool ]]; then
+        echo "L’hôte ne prend pas en charge le préchauffage de Gatekeeper, ignoré..."
+        return
+    fi
+
+    echo "Préchauffage de Gatekeeper pour l’application : $appPath"
+    /usr/bin/gktool scan $appPath
+}
+
+function _loadUpdateCheckAgent() {
+    local label="com.goldenbridge.goldenbridge.update-check"
+    local agentPath="$pathToTargetVolume/Library/LaunchAgents/$label.plist"
+
+    if [[ $pathToTargetVolume != "/" || ! -f $agentPath ]]; then
+        return 0
+    fi
+
+    /usr/sbin/chown root:wheel "$agentPath"
+    /bin/chmod 644 "$agentPath"
+
+    local consoleUID=$(/usr/bin/stat -f %u /dev/console 2>/dev/null)
+    if [[ -z $consoleUID || $consoleUID == 0 ]]; then
+        echo "Aucun utilisateur connecté, la vérification des mises à jour débutera à la prochaine connexion"
+        return 0
+    fi
+
+    if /bin/launchctl print "gui/$consoleUID/$label" >/dev/null 2>&1; then
+        echo "Vérification des mises à jour déjà chargée pour l’UID $consoleUID"
+        return 0
+    fi
+
+    echo "Chargement de la vérification des mises à jour pour l’UID $consoleUID"
+    /bin/launchctl bootstrap "gui/$consoleUID" "$agentPath" 2>/dev/null || echo "Échec du chargement de la vérification des mises à jour, elle débutera à la prochaine connexion"
+    return 0
+}
+
+function _migrateLaunchServices() {
+    local domain="com.goldenbridge.goldenbridge"
+    # Exécutables d’installations legacy (noms précédents), conservés pour migrer les services
+    local -a legacyBinaries=(
+        "/Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app/Contents/MacOS/GoldenBridge"
+        "/Library/Application Support/gabriel-vienne/GatePatcher/GoldenBridge.app/Contents/MacOS/GoldenBridge"
+        "/Library/Application Support/gabriel-vienne/GatePatcher/GatePatcher.app/Contents/MacOS/GatePatcher"
+        "/Library/Application Support/gabriel-vienne/GatePatcher/BridgePatcher.app/Contents/MacOS/BridgePatcher"
+        "/Library/Application Support/gabriel-vienne/GatePatcher/OpenCore-Patcher-T2.app/Contents/MacOS/OpenCore-Patcher-T2"
+    )
+    local newBinary="/Library/Application Support/gabriel-vienne/GoldenBridge/GoldenBridge.app/Contents/MacOS/GoldenBridge"
+
+    for launchServiceVariant in "$pathToTargetVolume/Library/LaunchAgents" "$pathToTargetVolume/Library/LaunchDaemons"; do
+        if [[ ! -d $launchServiceVariant ]]; then
+            continue
+        fi
+
+        for launchServicePath in "$launchServiceVariant"/$domain*.plist(N); do
+            # Ne jamais écrire à travers un lien symbolique en tant que root
+            if [[ -L $launchServicePath ]]; then
+                continue
+            fi
+            local program=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$launchServicePath" 2>/dev/null)
+            if (( ! ${legacyBinaries[(Ie)$program]} )); then
+                continue
+            fi
+            echo "Réorientation du service de lancement vers l’application renommée : $launchServicePath"
+            /usr/bin/plutil -replace ProgramArguments.0 -string "$newBinary" "$launchServicePath"
+            /usr/sbin/chown root:wheel "$launchServicePath"
+            /bin/chmod 644 "$launchServicePath"
+        done
+    done
+    return 0
+}
+
+function _linkLegacyInstallDirectory() {
+    # Répertoire d’installation legacy (avant le renommage en GoldenBridge)
+    local legacyDirectory="$pathToTargetVolume/Library/Application Support/gabriel-vienne/GatePatcher"
+    local linkPath="$legacyDirectory/GoldenBridge.app"
+
+    if [[ -L $legacyDirectory || ! -d $legacyDirectory || -e $linkPath ]]; then
+        return 0
+    fi
+    echo "Création d’un lien pour le programme de mise à jour de la version précédente : $linkPath"
+    # Lien relatif vers la nouvelle application, valable aussi sur un autre volume
+    /bin/ln -sfh "../GoldenBridge/GoldenBridge.app" "$linkPath"
+    return 0
+}
+
+function _startPatching() {
+    local executable=$1
+    local logPath=$(_logFile)
+
+    # Lancer le patchage
+    "$executable" "--patch_sys_vol" &> $logPath
+}
+
+function _logFile() {
+    echo "/Users/Shared/.GoldenBridge-AutoPatcher-Log-$(/bin/date +"%Y_%m_%d_%I_%M_%p").txt"
+}
+
+function _fixSettingsFilePermission() {
+    local settingsPath="$pathToTargetVolume/Users/Shared/.com.goldenbridge.goldenbridge.plist"
+
+    if [[ -e $settingsPath ]]; then
+        echo "Correction des permissions du fichier de réglages : $settingsPath"
+        /bin/chmod 666 $settingsPath
+    fi
+}
+
+function _reboot() {
+    /sbin/reboot
+}
+
+function _main() {
+    _setSUIDBit "$pathToTargetVolume/$helperPath"
+    _createAlias "$pathToTargetVolume/$mainAppPath" "$pathToTargetVolume/$shimAppPath"
+    _linkLegacyInstallDirectory
+    _migrateLaunchServices
+    _prewarmGatekeeper "$pathToTargetVolume/$mainAppPath"
+    _loadUpdateCheckAgent
+    _startPatching "$pathToTargetVolume/$executablePath"
+    _fixSettingsFilePermission
+    _reboot
+}
+
+
+# MARK: Main
+# ---------------------------
+
+echo "Démarrage du script de postinstallation..."
+_main
