@@ -7310,20 +7310,22 @@ static void hao_clean_one_class_list(uint64_t cls)
 static void trap_clean_class_walk(hao_thread *t, uint64_t arg)
 {
     (void)arg;
+    uint64_t cls = t->cpu.x[0] & 0x7ffffffffff8ull;
+    if (cls) hao_clean_one_class_list(cls);
     if (!hao_class_lists_cleaned) {
         hao_clean_one_class_list(0x1ed82cf70ull);
         hao_clean_one_class_list(0x1ed82cf98ull);
         hao_class_lists_cleaned = 1;
-        /* restore original pacibsp at 0x180436720 */
-        {
-            uint64_t site = 0x180436720ull;
-            hao_image *im = hao_image_for_addr(site);
-            if (im) {
-                uint32_t code = hao_clean_entry_orig_insn ? hao_clean_entry_orig_insn : 0xd503233fu;
-                hao_code_write(site, im->code_delta, &code, sizeof code);
-            }
+        fprintf(stderr, "hao: clean-class-walk: lists cleaned\n");
+    }
+    /* restore original pacibsp at 0x180436720 */
+    {
+        uint64_t site = 0x180436720ull;
+        hao_image *im = hao_image_for_addr(site);
+        if (im) {
+            uint32_t code = 0xd503233fu;
+            hao_code_write(site, im->code_delta, &code, sizeof code);
         }
-        fprintf(stderr, "hao: clean-class-walk: lists cleaned, re-running walk\n");
     }
     /* re-run the walk from its entry */
     t->cpu.pc = 0x180436720ull;

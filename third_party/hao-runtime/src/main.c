@@ -756,6 +756,21 @@ bool hao_run_guest_libc_init(hao_thread *t)
                 fprintf(stderr, "hao: pid1: class-walk abort probe not patched (%s) insn=%#llx\n", im ? im->path : "no image", (unsigned long long)(uint32_t)dw);
             }
         }
+        /* Hook foreach_realized_class_and_subclass_2 (0x180436720) entry with the
+         * clean-class-walk trap: clean subclass lists (host pointers + cycles)
+         * before traversal. */
+        {
+            extern uint64_t hao_clean_class_walk_trap(void);
+            uint64_t site = 0x180436720ull, w = 0;
+            hao_image *im = hao_image_for_addr(site);
+            if (im && strstr(im->path, "libobjc") && hao_probe_read8(site, &w)) {
+                uint64_t trap = hao_clean_class_walk_trap();
+                uint32_t code[4] = {0x58000050u, 0xD61F0200u, 0, 0};
+                memcpy(code + 2, &trap, 8);
+                hao_code_write(site, im->code_delta, code, sizeof code);
+                fprintf(stderr, "hao: pid1: clean-class-walk entry -> trap %#llx\n", (unsigned long long)trap);
+            }
+        }
         /* Fix PAC: nop autdb + brk in foreach_realized_class_and_subclass_2 rw load (0x180410524, 0x180410538). */
         {
             uint64_t sites[2] = {0x180410524ull, 0x180410538ull};
